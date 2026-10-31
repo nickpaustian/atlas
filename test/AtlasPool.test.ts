@@ -14,6 +14,12 @@ const channel = (pool: AtlasPool, name: "map" | "normalMap" = "map") => {
   c.cache.upload = () => {}
   return c
 }
+// One frame: post the wants, settle the atlas, and read back the grants
+const decide = (c: AtlasChannel, wants: { priority: number }[], now: number) => {
+  c.post(wants, 0, now)
+  c.cache.residency.settle(now)
+  return c.post([], 0, now)
+}
 const land = (c: AtlasChannel, keys: number[], now: number) => {
   c.loaded.push(...keys.map((key) => ({ key, image: image() })))
   return c.uploadLoaded(renderer, scheduler, 0, 100, now)
@@ -40,7 +46,7 @@ describe("AtlasPool", () => {
     expect(a.cache.capacity).toBe(9)
     const fine = [0, 1, 2, 3].flatMap((x) => [pageKey(0, x, 0), pageKey(0, x, 1)])
     expect(land(a, [rootKey(manifest), ...fine], 0)).toBe(9)
-    expect(a.offer([{ priority: 1 }], 0, 50)).toEqual([])
+    expect(decide(a, [{ priority: 1 }], 50)).toEqual([])
 
     expect(land(b, [rootKey(manifest), pageKey(1, 0, 0)], 500)).toBe(2)
     expect(a.pageTable.isResident(rootKey(manifest))).toBe(true)
@@ -48,8 +54,8 @@ describe("AtlasPool", () => {
     expect(b.pageTable.residentCount).toBe(2)
     // Both textures' pages in a recent cut: only a want worth more than 1.5 x a page of a's moves
     for (const key of [...a.pageTable.residentKeys()]) a.touch(key, 520, 10)
-    expect(b.offer([{ priority: 2 }, { priority: 1 }], 0, 550)).toEqual([])
-    expect(b.offer([{ priority: 20 }, { priority: 2 }], 0, 560)).toEqual([{ priority: 20 }])
+    expect(decide(b, [{ priority: 2 }, { priority: 1 }], 550)).toEqual([])
+    expect(decide(b, [{ priority: 20 }, { priority: 2 }], 560)).toEqual([{ priority: 20 }])
     b.wantedAt.set(pageKey(1, 1, 0), 20)
     expect(land(b, [pageKey(1, 1, 0)], 570)).toBe(1)
     expect(a.pageTable.residentCount).toBe(6)
@@ -57,7 +63,7 @@ describe("AtlasPool", () => {
 
     a.dispose()
     expect(pool.stats.caches[0]).toMatchObject({ channels: 1, freeSlots: 6 })
-    expect(b.offer([{ priority: 2 }, { priority: 1 }], 0, 600)).toHaveLength(2)
+    expect(decide(b, [{ priority: 2 }, { priority: 1 }], 600)).toHaveLength(2)
     b.dispose()
     pool.dispose()
   })

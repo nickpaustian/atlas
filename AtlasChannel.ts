@@ -204,10 +204,10 @@ export default class AtlasChannel {
     if (slot !== undefined) this.cache.residency.touch(slot, now, value)
   }
 
-  // Of what this channel wants, what its atlas can take now, ranked with every other channel
-  // sharing the atlas
-  public offer<T extends { priority: number }>(wanted: T[], pending: number, now: number): T[] {
-    return this.cache.residency.offer(this.owner, wanted, pending, now)
+  // Posts what this channel wants to its atlas, to be ranked with every other channel sharing
+  // it when the atlas settles; returns what the last settle granted it
+  public post<T extends { priority: number }>(wanted: T[], pending: number, now: number): T[] {
+    return this.cache.residency.post(this.owner, wanted, pending, now)
   }
 
   // Moves downloaded tiles into slots, at most `budget` this frame and at least one, stopping

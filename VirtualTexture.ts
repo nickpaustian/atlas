@@ -329,7 +329,7 @@ export default class VirtualTexture {
   // page and its ancestors is mapped into every channel; what is resident gets touched, the
   // rest is ranked by coverage, the quality gap it would close and closeness to the screen
   // centre, and only as many as the channel's atlas can take are asked for, ranked with the
-  // other textures sharing it. Whatever does not
+  // other textures sharing it when the atlas settles, a feedback pass later. Whatever does not
   // make the cut simply keeps drawing from its resident ancestor, so with a small atlas the
   // finest level appears at the centre and fades to coarser levels toward the edges.
   private collectRequests(wanted: Map<PageKey, PageCoverage>): void {
@@ -378,8 +378,11 @@ export default class VirtualTexture {
         }
       }
 
-      for (const candidate of channel.offer(candidates, pendingHere, now)) {
-        this.scheduler.want(channel, candidate.key, candidate.priority, candidate.direct, this.pass)
+      // Granted at the atlas's last settle, as far as still wanted and not on its way
+      const askable = new Map(candidates.map((candidate) => [candidate.key, candidate]))
+      for (const { key } of channel.post(candidates, pendingHere, now)) {
+        const candidate = askable.get(key)
+        if (candidate) this.scheduler.want(channel, key, candidate.priority, candidate.direct, this.pass)
       }
     }
 
