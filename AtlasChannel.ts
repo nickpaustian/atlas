@@ -1,4 +1,6 @@
 import * as THREE from "three"
+import type { ResidencyOwner } from "@nickpaustian/tethys"
+import type AtlasPool from "./AtlasPool.js"
 import PageCache from "./PageCache.js"
 import PageTable from "./PageTable.js"
 import type TileScheduler from "./TileScheduler.js"
@@ -28,7 +30,7 @@ export interface ChannelOptions {
   source: TileSource
   // Cap on the finest texels this channel will ever stream (e.g. 1024 keeps a 4k map at 1k)
   maxSize?: number
-  // This channel's atlas, overriding the virtual texture's atlasSize
+  // This channel's atlas, overriding the virtual texture's atlasSize; ignored with an atlas pool
   atlasSize?: number
   colorSpace?: THREE.ColorSpace
 }
@@ -42,7 +44,15 @@ export interface ChannelStats {
   minLevel: number
   offset: number
   atlasSize: number
+  // Levels the budget adds to the lod bias for this channel's atlas
+  lodBias: number
+  // The channel's own: its page table, and its atlas when the atlas is not shared
   memoryBytes: number
+}
+
+export interface ChannelSharing {
+  atlasPool?: AtlasPool
+  budget?: boolean
 }
 
 const srgbChannels: ChannelName[] = ["map", "emissiveMap"]
@@ -58,7 +68,9 @@ const fallbacks: Record<ChannelName, THREE.Vector4> = {
 }
 
 // One streamed map. All channels share the reference channel's UV space and feedback; this
-// one may be smaller (offset levels coarser) and may be capped (minLevel) on top of that.
+// one may be smaller (offset levels coarser) and may be capped (minLevel) on top of that. Its
+// tiles live in a PageCache, its own or one shared through an AtlasPool, where it is one owner
+// among the channels of other textures.
 export default class AtlasChannel {
   public readonly name: ChannelName
   public readonly source: TileSource
@@ -80,12 +92,18 @@ export default class AtlasChannel {
 
   private totalUploads: number = 0
   private totalDropped: number = 0
+  private readonly ownsCache: boolean
+  private readonly owner: ResidencyOwner
+  // The atlas slot each of this channel's resident pages is in, and the reverse
+  private slotOf: Map<PageKey, number> = new Map()
+  private keyOf: Map<number, PageKey> = new Map()
 
   constructor(
     name: ChannelName,
     { source, maxSize, colorSpace, atlasSize }: ChannelOptions,
     reference: TileManifest,
-    defaultAtlasSize: number
+    defaultAtlasSize: number,
+    { atlasPool, budget }: ChannelSharing = {}
   ) {
     this.name = name
     this.source = source
@@ -108,12 +126,22 @@ export default class AtlasChannel {
     this.capLevel = THREE.MathUtils.clamp(cap, 0, this.maxLevel)
     this.root = rootKey(m)
 
-    this.cache = new PageCache({
-      tileSize: m.tileSize,
-      border: m.border,
-      atlasSize: atlasSize ?? defaultAtlasSize,
-      colorSpace: colorSpace ?? (srgbChannels.includes(name) ? THREE.SRGBColorSpace : THREE.NoColorSpace),
-    })
+    const space = colorSpace ?? (srgbChannels.includes(name) ? THREE.SRGBColorSpace : THREE.NoColorSpace)
+    this.ownsCache = !atlasPool
+    this.cache = atlasPool
+      ? atlasPool.cacheFor(m.tileSize, m.border, space)
+      : new PageCache({ tileSize: m.tileSize, border: m.border, atlasSize: atlasSize ?? defaultAtlasSize, colorSpace: space, budget })
+    this.owner = {
+      pinned: (slot) => this.keyOf.get(slot) === this.root,
+      evict: (slot) => {
+        const key = this.keyOf.get(slot)
+        if (key === undefined) return
+        this.keyOf.delete(slot)
+        this.slotOf.delete(key)
+        this.pageTable.setEvicted(key)
+      },
+    }
+    this.cache.residency.join(this.owner)
     this.pageTable = new PageTable(m, this.cache.slotsPerRow)
 
     this.uniforms = {
@@ -161,13 +189,29 @@ export default class AtlasChannel {
     return covering === -1 ? this.maxLevel + 1 : pageLevel(covering)
   }
 
+  // The page in an atlas slot, when this channel holds it; -1 when the slot is free or another's
+  public slotKey(slot: number): PageKey | -1 {
+    return this.keyOf.get(slot) ?? -1
+  }
+
+  // Keeps a resident page's slot from being taken for protectMs
+  public touch(key: PageKey, now: number): void {
+    const slot = this.slotOf.get(key)
+    if (slot !== undefined) this.cache.residency.touch(slot, now)
+  }
+
+  // Of what this channel wants, what its atlas can take now, ranked with every other channel
+  // sharing the atlas
+  public offer<T extends { priority: number }>(wanted: T[], pending: number, now: number): T[] {
+    return this.cache.residency.offer(this.owner, wanted, pending, now)
+  }
+
   // Moves downloaded tiles into slots, at most `budget` this frame and at least one, stopping
   // past `deadline`; re-uploads the page table if residency changed or a page is still fading
   public uploadLoaded(
     renderer: THREE.WebGLRenderer,
     scheduler: TileScheduler,
     frame: number,
-    minIdleFrame: number,
     budget: number,
     now: number = performance.now(),
     deadline: number = Infinity
@@ -178,16 +222,22 @@ export default class AtlasChannel {
       if (!page) break
       const { key, image } = page
       scheduler.taken(this, key)
-      const allocation = this.cache.allocate(key, frame, minIdleFrame, (k) => k === this.root)
-      if (!allocation) {
+      if (this.slotOf.has(key)) {
+        image.close()
+        this.touch(key, now)
+        continue
+      }
+      const slot = this.cache.residency.allocate(this.owner, now)
+      if (slot === -1) {
         image.close()
         scheduler.dropped(this, key, frame)
         this.totalDropped++
         continue
       }
-      if (allocation.evicted !== -1) this.pageTable.setEvicted(allocation.evicted)
-      this.cache.upload(renderer, allocation.slot, image)
-      this.pageTable.setResident(key, allocation.slot, now)
+      this.slotOf.set(key, slot)
+      this.keyOf.set(slot, key)
+      this.cache.upload(renderer, slot, image)
+      this.pageTable.setResident(key, slot, now)
       image.close()
       uploads++
       this.totalUploads++
@@ -206,7 +256,8 @@ export default class AtlasChannel {
       minLevel: this.minLevel,
       offset: this.offset,
       atlasSize: this.cache.size,
-      memoryBytes: this.cache.memoryBytes + this.pageTable.memoryBytes,
+      lodBias: this.cache.lodBias,
+      memoryBytes: (this.ownsCache ? this.cache.memoryBytes : 0) + this.pageTable.memoryBytes,
     }
   }
 
@@ -214,6 +265,9 @@ export default class AtlasChannel {
     this.loaded.forEach((page) => page.image.close())
     this.loaded.length = 0
     this.pageTable.dispose()
-    this.cache.dispose()
+    this.cache.residency.release(this.owner)
+    this.slotOf.clear()
+    this.keyOf.clear()
+    if (this.ownsCache) this.cache.dispose()
   }
 }

@@ -1,5 +1,6 @@
 import * as THREE from "three"
 import AtlasChannel, { type ChannelName, type ChannelOptions, type ChannelStats } from "./AtlasChannel.js"
+import type AtlasPool from "./AtlasPool.js"
 import FeedbackPass, { type PageCoverage } from "./FeedbackPass.js"
 import type { PoolClient } from "./pool.js"
 import TileScheduler, { type SchedulerOptions, type SchedulerStats } from "./TileScheduler.js"
@@ -28,8 +29,11 @@ export interface VirtualTextureOptions {
   // smaller than the largest (the reference) by a power of two and may be capped with maxSize
   channels?: Partial<Record<ChannelName, ChannelInput>>
   // Largest each channel's square atlas may be, in texels (4096 holds 15x15 tiles of 256 + 4
-  // border; 2048 holds 7x7). Lower it for low-end devices; channels can override it.
+  // border; 2048 holds 7x7). Lower it for low-end devices; channels can override it. Ignored
+  // with an atlas pool
   atlasSize?: number
+  // Atlases shared with other virtual textures, so they stream into one budget per format
+  atlasPool?: AtlasPool
   // How much closeness to the screen centre counts in the slot budget. Screen coverage is the
   // main factor; position mostly breaks ties. 0 ignores position, 1 (default) makes a centre
   // page worth about 1.25 corner pages of the same size, 4 makes it worth about two
@@ -54,7 +58,7 @@ export interface VirtualTextureOptions {
   fadeMs?: number
   // When a channel's atlas is full and pages are still wanted, pick coarser pages (a lod bias
   // on top of `lodBias`, half a level at a time) until the cut fits, and ease back as room
-  // returns; see the budgetLodBias stat
+  // returns; see the budgetLodBias stat. With an atlas pool this is the pool's
   budget?: boolean
   // Network: shared concurrency, abort grace and progress threshold, drop cooldown
   scheduler?: SchedulerOptions
@@ -95,7 +99,6 @@ export default class VirtualTexture {
   public feedbackInterval: number
   public uploadsPerFrame: number
   public uploadBudgetMs: number
-  public budget: boolean
 
   private frame: number = 0
   private pass: number = 0
@@ -104,8 +107,6 @@ export default class VirtualTexture {
   private centreBias: number
   private ownLodBias: number
   private budgetBias: number = 0
-  private lastBudget: number = 0
-  private uploadsAtBudget: number = 0
 
   constructor({
     source,
@@ -123,11 +124,11 @@ export default class VirtualTexture {
     budget = true,
     scheduler = {},
     pool,
+    atlasPool,
   }: VirtualTextureOptions) {
     this.feedbackInterval = feedbackInterval
     this.uploadsPerFrame = uploadsPerFrame
     this.uploadBudgetMs = uploadBudgetMs
-    this.budget = budget
     this.centreBias = centreBias
     this.ownLodBias = lodBias
 
@@ -146,7 +147,7 @@ export default class VirtualTexture {
     this.manifest = reference.options.source.manifest
 
     for (const { name, options: channelOptions } of options) {
-      const channel = new AtlasChannel(name, channelOptions, this.manifest, atlasSize)
+      const channel = new AtlasChannel(name, channelOptions, this.manifest, atlasSize, { atlasPool, budget })
       channel.fadeMs = fadeMs
       this.channels.set(name, channel)
     }
@@ -240,9 +241,19 @@ export default class VirtualTexture {
     return this.ownLodBias
   }
 
-  // The budget's bias in levels, on top of the texture's own
+  // The budget's bias in levels, on top of the texture's own: the largest of its atlases'
   public get budgetLodBias(): number {
     return this.budgetBias
+  }
+
+  // Whether the atlases' budget picks coarser pages when they are full; shared atlases' setting
+  // is every texture's in them
+  public get budget(): boolean {
+    return this.reference.cache.residency.budget
+  }
+
+  public set budget(on: boolean) {
+    for (const channel of this.channels.values()) channel.cache.residency.budget = on
   }
 
   private applyLodBias(): void {
@@ -300,22 +311,25 @@ export default class VirtualTexture {
 
     // Each upload reads a tile's pixels and writes them, a fraction of a millisecond; a burst
     // after a zoom is spread over frames by the budget
-    const minIdleFrame = this.minIdleFrame
     const now = performance.now()
     const deadline = now + this.uploadBudgetMs
     for (const channel of this.channels.values()) {
-      channel.uploadLoaded(renderer, this.scheduler, this.frame, minIdleFrame, this.uploadsPerFrame, now, deadline)
+      channel.uploadLoaded(renderer, this.scheduler, this.frame, this.uploadsPerFrame, now, deadline)
     }
-  }
 
-  private get minIdleFrame(): number {
-    return this.frame - this.feedbackInterval * 2
+    let bias = 0
+    for (const channel of this.channels.values()) bias = Math.max(bias, channel.cache.lodBias)
+    if (bias !== this.budgetBias) {
+      this.budgetBias = bias
+      this.applyLodBias()
+    }
   }
 
   // Wanted pages arrive in reference terms with their screen coverage and position. Each
   // page and its ancestors is mapped into every channel; what is resident gets touched, the
   // rest is ranked by coverage, the quality gap it would close and closeness to the screen
-  // centre, and only as many as the channel's cache can take are asked for. Whatever does not
+  // centre, and only as many as the channel's atlas can take are asked for, ranked with the
+  // other textures sharing it. Whatever does not
   // make the cut simply keeps drawing from its resident ancestor, so with a small atlas the
   // finest level appears at the centre and fades to coarser levels toward the edges.
   private collectRequests(wanted: Map<PageKey, PageCoverage>): void {
@@ -337,9 +351,7 @@ export default class VirtualTexture {
       }
     }
 
-    const minIdleFrame = this.minIdleFrame
-    let unmet = 0
-    let pending = 0
+    const now = performance.now()
     for (const channel of this.channels.values()) {
       const wants = new Map<PageKey, Demand>()
       for (const [key, entry] of reference) {
@@ -350,7 +362,7 @@ export default class VirtualTexture {
       let pendingHere = 0
       for (const [key, entry] of wants) {
         if (channel.pageTable.isResident(key)) {
-          channel.cache.touch(key, this.frame)
+          channel.touch(key, now)
           continue
         }
         const gap = channel.shownLevel(key) - pageLevel(key)
@@ -363,39 +375,12 @@ export default class VirtualTexture {
         }
       }
 
-      const budget =
-        channel.cache.availableSlots(minIdleFrame, (k) => k === channel.root) - pendingHere
-      candidates.sort((a, b) => b.priority - a.priority)
-      for (const candidate of candidates.slice(0, Math.max(0, budget))) {
+      for (const candidate of channel.offer(candidates, pendingHere, now)) {
         this.scheduler.want(channel, candidate.key, candidate.priority, candidate.direct, this.pass)
       }
-      unmet += Math.max(0, candidates.length - Math.max(0, budget))
-      pending += pendingHere
     }
 
     this.scheduler.endPass(this.pass)
-    this.adjustBudget(unmet, pending, minIdleFrame)
-  }
-
-  // Judged every 600 ms, longer than a page's protection: the bias rises half a level while
-  // pages are wanted that no slot can take and nothing was placed since the last decision, and
-  // eases back a quarter at a time once nothing is unmet or in flight and a tenth of the
-  // reference atlas is free
-  private adjustBudget(unmet: number, pending: number, minIdleFrame: number): void {
-    const now = performance.now()
-    if (!this.budget || now - this.lastBudget < 600) return
-    const uploads = [...this.channels.values()].reduce((n, c) => n + c.stats.uploads, 0)
-    const placed = uploads - this.uploadsAtBudget
-    this.uploadsAtBudget = uploads
-    this.lastBudget = now
-    const cache = this.reference.cache
-    let bias = this.budgetBias
-    if (unmet > 0 && placed === 0) bias = Math.min(4, bias + 0.5)
-    else if (unmet === 0 && pending === 0 && bias > 0 && cache.availableSlots(minIdleFrame, (k) => k === this.reference.root) > cache.capacity * 0.1) bias = Math.max(0, bias - 0.25)
-    if (bias !== this.budgetBias) {
-      this.budgetBias = bias
-      this.applyLodBias()
-    }
   }
 
   // 1 at the centre falling to 1 / (1 + 0.25 · centreBias) at the corners

@@ -1,0 +1,59 @@
+import { describe, it, expect } from "vitest"
+import * as THREE from "three"
+import { AtlasChannel, AtlasPool, TileScheduler, pageKey, rootKey, type TileManifest, type TileSource } from "../index.js"
+
+const manifest: TileManifest = { width: 1024, height: 1024, contentWidth: 1024, contentHeight: 1024, tileSize: 256, border: 4, cols: 4, rows: 4, levels: 3, format: "webp" }
+const source: TileSource = { manifest, url: () => "" }
+const renderer = {} as THREE.WebGLRenderer
+const scheduler = new TileScheduler()
+const image = () => ({ close: () => {} }) as ImageBitmap
+
+// A channel of its own texture in the pool, whose uploads only record the slot
+const channel = (pool: AtlasPool, name: "map" | "normalMap" = "map") => {
+  const c = new AtlasChannel(name, { source }, manifest, 4096, { atlasPool: pool })
+  c.cache.upload = () => {}
+  return c
+}
+const land = (c: AtlasChannel, keys: number[], now: number) => {
+  c.loaded.push(...keys.map((key) => ({ key, image: image() })))
+  return c.uploadLoaded(renderer, scheduler, 0, 100, now)
+}
+
+describe("AtlasPool", () => {
+  it("gives textures with the same tiles one atlas per colour space", () => {
+    const pool = new AtlasPool({ atlasSize: 1024 })
+    const a = channel(pool)
+    const b = channel(pool)
+    const data = channel(pool, "normalMap")
+    expect(a.cache).toBe(b.cache)
+    expect(data.cache).not.toBe(a.cache)
+    expect(pool.stats.caches.map((c) => c.channels)).toEqual([2, 1])
+    expect(a.stats.memoryBytes).toBe(a.pageTable.memoryBytes)
+    pool.dispose()
+  })
+
+  it("takes the least recently used slot from another texture, never its root, and frees a texture's slots when it goes", () => {
+    // 1024 / 264 holds 3 x 3 slots
+    const pool = new AtlasPool({ atlasSize: 1024, protectMs: 100 })
+    const a = channel(pool)
+    const b = channel(pool)
+    expect(a.cache.capacity).toBe(9)
+    const fine = [0, 1, 2, 3].flatMap((x) => [pageKey(0, x, 0), pageKey(0, x, 1)])
+    expect(land(a, [rootKey(manifest), ...fine], 0)).toBe(9)
+    expect(a.offer([{ priority: 1 }], 0, 50)).toEqual([])
+
+    expect(land(b, [rootKey(manifest), pageKey(1, 0, 0)], 500)).toBe(2)
+    expect(a.pageTable.isResident(rootKey(manifest))).toBe(true)
+    expect(a.pageTable.residentCount).toBe(7)
+    expect(b.pageTable.residentCount).toBe(2)
+    // Both textures' pages in a recent cut: nothing can move
+    for (const key of [...a.pageTable.residentKeys()]) a.touch(key, 520)
+    expect(b.offer([{ priority: 2 }, { priority: 1 }], 0, 550)).toEqual([])
+
+    a.dispose()
+    expect(pool.stats.caches[0]).toMatchObject({ channels: 1, freeSlots: 7 })
+    expect(b.offer([{ priority: 2 }, { priority: 1 }], 0, 600)).toHaveLength(2)
+    b.dispose()
+    pool.dispose()
+  })
+})

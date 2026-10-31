@@ -46,6 +46,13 @@ try {
 } catch {
   fail("three is not installed next to this package")
 }
+// The atlases' slot bookkeeping imports Tethys
+let tethysDir
+try {
+  tethysDir = join(dirname(createRequire(import.meta.url).resolve("@nickpaustian/tethys/package.json")), "dist")
+} catch {
+  fail("@nickpaustian/tethys is not installed next to this package")
+}
 
 const page = `<!doctype html>
 <html>
@@ -63,7 +70,7 @@ const page = `<!doctype html>
     border-radius: 6px; font: 12px ui-monospace, Menlo, monospace; }
 </style>
 <script type="importmap">
-{ "imports": { "three": "/three/build/three.module.js", "three/addons/": "/three/examples/jsm/", "@nickpaustian/atlas": "/dist/index.js" } }
+{ "imports": { "three": "/three/build/three.module.js", "three/addons/": "/three/examples/jsm/", "@nickpaustian/atlas": "/dist/index.js", "@nickpaustian/tethys": "/tethys/index.js" } }
 </script>
 </head>
 <body>
@@ -170,6 +177,7 @@ await serve({
     ...Object.entries(channels).map(([name, folder]) => ({ prefix: `/asset/${name}`, dir: folder })),
     { prefix: "/dist", dir: dist },
     { prefix: "/three", dir: threeDir },
+    { prefix: "/tethys", dir: tethysDir },
   ],
   pages: { "/": page },
   port: Number(option("port", 4181)),

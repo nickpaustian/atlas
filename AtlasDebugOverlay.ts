@@ -182,8 +182,9 @@ export default class AtlasDebugOverlay {
 
     ctx.clearRect(0, 0, width, height)
     for (let slot = 0; slot < cache.capacity; slot++) {
-      const key = cache.slotKey(slot)
-      ctx.fillStyle = key === -1 ? "#222" : css(levelColor(pageLevel(key) / maxLevel), 0.9)
+      const key = channel.slotKey(slot)
+      // Slots another texture sharing the atlas holds are grey
+      ctx.fillStyle = key !== -1 ? css(levelColor(pageLevel(key) / maxLevel), 0.9) : cache.residency.ownerOf(slot) ? "#555" : "#222"
       ctx.fillRect((slot % cols) * cellW + 0.5, Math.floor(slot / cols) * cellH + 0.5, cellW - 1, cellH - 1)
     }
   }

@@ -4,7 +4,7 @@ Virtual texturing for three.js. Atlas lets a mesh show an image far larger than 
 
 Use it when a single object carries more texture than fits in memory at once: scanned artefacts with 8k to 16k maps, large documents and paintings, or several high-resolution maps (colour, normal, roughness) on one mesh. For textures that already fit on the GPU, a plain `Texture` is simpler and faster.
 
-Terms follow the literature: tiles are *pages*, the indirection texture is the *page table*, and the one physical texture the pages are packed into is the *atlas*. Atlas is the Titan who holds up the sky; its sibling [Theia](https://github.com/nickpaustian/theia) streams geometry the same way, and [Tethys](https://github.com/nickpaustian/tethys) shares a connection budget between them.
+Terms follow the literature: tiles are *pages*, the indirection texture is the *page table*, and the one physical texture the pages are packed into is the *atlas*. Atlas is the Titan who holds up the sky; its sibling [Theia](https://github.com/nickpaustian/theia) streams geometry the same way, and [Tethys](https://github.com/nickpaustian/tethys) shares a connection budget between them and keeps the books for their shared memory budgets.
 
 ## Install
 
@@ -12,7 +12,7 @@ Terms follow the literature: tiles are *pages*, the indirection texture is the *
 npm install @nickpaustian/atlas three
 ```
 
-`three` is a peer dependency, tested from r159 to r169. The build tools need Node 18 or later; they use [sharp](https://sharp.pixelplumbing.com), which installs with the package.
+`three` is a peer dependency, tested from r159 to r169. [Tethys](https://github.com/nickpaustian/tethys) (no dependencies) comes with it for the atlases' slot bookkeeping. The build tools need Node 18 or later; they use [sharp](https://sharp.pixelplumbing.com), which installs with the package.
 
 ## Usage
 
@@ -63,6 +63,29 @@ const vt = new VirtualTexture({
 
 Any built-in material works: `attach` expands the three chunk that samples each slot (`map_fragment`, `normal_fragment_maps`, `aomap_fragment`, ...) and swaps its `texture2D` call for the atlas lookup through `onBeforeCompile`. A patch already on the material runs first and stays, and `detach` restores it. Custom materials can include `atlasSharedChunk` and `atlasChannelChunk(name)` and call `atlasSample_<name>(uv)` directly.
 
+### Several textures, one budget
+
+Virtual textures given one `AtlasPool` share its atlases, one for each tile size, border and colour space they use (usually one for colour maps and one for data maps), so a scene's textures stream into one memory budget: a texture far away needs a tile or two, one up close takes what it needs from the same atlas. Requests are ranked across the textures by screen coverage, a slot is taken from whichever texture used it least recently (never a root page), and the atlas's lod bias coarsens every texture in it evenly when the scene wants more than fits. Disposing a texture frees its slots for the rest. Each texture keeps its own feedback pass and page table.
+
+```ts
+import { AtlasPool, VirtualTexture, loadTileSource } from "@nickpaustian/atlas"
+
+const atlasPool = new AtlasPool({ atlasSize: 4096 })
+const statue = new VirtualTexture({ source: await loadTileSource("/tiles/statue"), atlasPool })
+const plinth = new VirtualTexture({ source: await loadTileSource("/tiles/plinth"), atlasPool })
+
+atlasPool.stats   // per atlas: channels, capacity, freeSlots, lodBias, memory
+atlasPool.dispose()   // once its textures are disposed
+```
+
+| option | default | meaning |
+| --- | --- | --- |
+| `atlasSize` | 4096 | largest each atlas may be, in texels; with a pool, the textures' own `atlasSize` is ignored |
+| `protectMs` | 200 | milliseconds a slot used by any texture's feedback stays safe from being taken |
+| `budget` | true | pick coarser pages on every texture in an atlas while it cannot hold what they want |
+
+The slot bookkeeping is Tethys's `ResidencyPool`, which Theia uses for geometry pages too.
+
 ## Options
 
 `new VirtualTexture(options)`:
@@ -88,6 +111,7 @@ Any built-in material works: `attach` expands the three chunk that samples each 
 | `scheduler.cooldownFrames` | 30 | frames before re-requesting a tile the cache could not take |
 | `scheduler.valuePerByte` | false | with `pool`: rank tiles by priority per byte of the tile rather than by priority alone, so a small tile that closes as much of a gap as a large one goes first and a pool shared with Theia weighs tiles against pages by one measure. A tile's size is the mean received at its level on its channel |
 | `scheduler.expectedTileBytes` | 16384 | the size assumed for a level until a tile of it has arrived |
+| `atlasPool` | none | an `AtlasPool` whose atlases this texture shares with others; see above |
 | `pool` | none | a client of a shared fetch pool ([Tethys](https://github.com/nickpaustian/tethys)); the pool then owns the connection budget |
 
 A channel entry is either a `TileSource` or:
@@ -103,7 +127,7 @@ A channel entry is either a `TileSource` or:
 
 ## Sizing for a device
 
-`atlasSize` is the knob, globally and per channel, so a cheap map can run on a small cache while the diffuse keeps a large one. Each channel costs `atlasSize² × 4` bytes of GPU memory plus a tiny page table; `vt.stats.memoryBytes` reports the total. Pick the size from the device class before constructing, and keep it under `renderer.capabilities.maxTextureSize`.
+`atlasSize` is the knob, globally and per channel (or on the `AtlasPool`, for textures sharing atlases), so a cheap map can run on a small cache while the diffuse keeps a large one. Each channel costs `atlasSize² × 4` bytes of GPU memory plus a tiny page table; `vt.stats.memoryBytes` reports the total. Pick the size from the device class before constructing, and keep it under `renderer.capabilities.maxTextureSize`.
 
 When a view wants more pages than a channel's atlas can hold, requests are cut by priority and the pages that miss out keep drawing from their resident ancestor, so the finest level appears at the screen centre and fades to coarser levels toward the edges. Nothing is evicted while it is wanted, so a still camera never pops. `detailCap` is the runtime counterpart: raise it while the network is slow or the camera is moving, lower it once things settle.
 
@@ -139,7 +163,7 @@ The `atlas` command runs from the package (`npx atlas`, or on the path after a g
 
 ## Stats and debugging
 
-`vt.stats` reports, per frame: resident pages and capacity across channels, pending and requested pages, uploads, failures, GPU memory, the current `detailCap` and `budgetLodBias`, a per-channel breakdown (resident, capacity, uploads, dropped, `minLevel`, atlas size, memory) and the network counters (queued, in flight, completed, aborted, failures, bytes).
+`vt.stats` reports, per frame: resident pages and capacity across channels, pending and requested pages, uploads, failures, GPU memory, the current `detailCap` and `budgetLodBias`, a per-channel breakdown (resident, capacity, uploads, dropped, `minLevel`, atlas size, the atlas's `lodBias`, memory, which leaves out an atlas shared through a pool) and the network counters (queued, in flight, completed, aborted, failures, bytes).
 
 - `vt.debugTint = 1` tints every pixel by the level it draws from, green for level 0 through red for the coarsest, keeping the texture's luminance so the image stays readable. `vt.debugTint = 2` paints each triangle flat with the level its centroid draws from (needs `triangleTint` on attach). `vt.cycleDebugTint()` steps off, pixel, triangle.
 - `new AtlasDebugOverlay(vt)` adds a fixed-position panel: the virtual texture unwrapped with each level-0 page coloured by the level it currently draws from and resident pages outlined at their own size, the content rect, the atlas slot occupancy, and a legend of levels with texel sizes and resident counts. Call `overlay.update()` each frame and `toggle()` to show it.
@@ -150,8 +174,8 @@ Both use the same ramp, `levelColor(t)` in JS and `atlasLevelColor(t)` in GLSL.
 
 1. **Tile pyramid** (offline). The build tool writes the padded pyramid described above.
 2. **Feedback pass** (every `feedbackInterval` frames). The attached meshes are rendered alone at `1/feedbackScale` resolution with a shader that outputs, per pixel, the page it wants: page x, page y and mip level, derived from the screen-space derivatives of the virtual UVs. The result is read back and decoded into a set of page keys.
-3. **Scheduler.** One queue for every channel with a shared concurrency budget. Each feedback pass restates what is wanted; anything not restated is dropped from the queue, and an in-flight fetch that stays unwanted past a grace period is aborted unless it is already mostly downloaded. A page's priority is its screen coverage, times the square of the quality gap it would close, times closeness to the screen centre, so a region drawing three levels too coarse outranks one drawing one level too coarse. An ancestor accumulates the coverage of every wanted page beneath it, so it wins while nothing covers that area and loses once a reasonable fallback is resident. Requests are capped to the slots the channel's cache can give, and a tile the cache could not take is not asked for again for a cooldown. Bodies are streamed so progress is known, direct pages use the fetch priority hint `high` and ancestors `low`, and tiles are decoded with `createImageBitmap`.
-4. **Page cache.** A square atlas of equal slots. Loaded tiles are uploaded into a slot with `texSubImage2D` on the raw context, which touches nothing else, as many a frame as the upload budget allows. Slots are reused least-recently-used first, and the root page is never evicted. When the atlas stays full while pages are still wanted, the level asked for is biased coarser until the cut fits, and eased back as room returns.
+3. **Scheduler.** One queue for every channel with a shared concurrency budget. Each feedback pass restates what is wanted; anything not restated is dropped from the queue, and an in-flight fetch that stays unwanted past a grace period is aborted unless it is already mostly downloaded. A page's priority is its screen coverage, times the square of the quality gap it would close, times closeness to the screen centre, so a region drawing three levels too coarse outranks one drawing one level too coarse. An ancestor accumulates the coverage of every wanted page beneath it, so it wins while nothing covers that area and loses once a reasonable fallback is resident. Requests are capped to the slots the channel's atlas can give, ranked with the other textures sharing it, and a tile the cache could not take is not asked for again for a cooldown. Bodies are streamed so progress is known, direct pages use the fetch priority hint `high` and ancestors `low`, and tiles are decoded with `createImageBitmap`.
+4. **Page cache.** A square atlas of equal slots. Loaded tiles are uploaded into a slot with `texSubImage2D` on the raw context, which touches nothing else, as many a frame as the upload budget allows. Slots are reused least-recently-used first, across every texture sharing the atlas, once out of use for `protectMs`, and no texture's root page is ever evicted. When the atlas stays full while pages are still wanted, the level asked for is biased coarser until the cut fits, and eased back as room returns.
 5. **Page table.** One mip level per page level. Each texel names the atlas slot of the finest resident page covering that virtual page, at that level or coarser, with how far that page has faded in since it landed in alpha. It is rebuilt on the CPU whenever residency changes or a page is still fading, and re-uploaded as a tiny data texture with explicit mip levels.
 6. **Sampling.** The material shader computes the desired level, looks up the page table at that level with `textureLod`, then samples the atlas inside the slot it names. A page with no tile of its own inherits its parent's slot, so there is always something to draw once the root has landed. A page still fading in is blended with the page it replaced, which the table one level above still names, so a level change dissolves rather than pops.
 

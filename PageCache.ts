@@ -1,5 +1,5 @@
 import * as THREE from "three"
-import type { PageKey } from "./TileSource.js"
+import { ResidencyPool } from "@nickpaustian/tethys"
 
 export interface PageCacheOptions {
   tileSize: number
@@ -7,23 +7,34 @@ export interface PageCacheOptions {
   // Largest the square atlas may be, in texels; as many whole slots as fit are used
   atlasSize?: number
   colorSpace?: THREE.ColorSpace
+  // Milliseconds a slot used by a texture's feedback stays safe from being taken
+  protectMs?: number
+  // When the atlas is full and tiles are still wanted, pick coarser pages (see lodBias)
+  budget?: boolean
 }
 
-// The physical texture: a square atlas of equal slots, each holding one bordered tile.
-// Slots are handed out free-first, then least recently used.
+// The physical texture: a square atlas of equal slots, each holding one bordered tile, shared
+// by every channel streaming into it (one cache per tile size, border and colour space; see
+// AtlasPool). Which slot a tile goes in, and which channel loses one, is a ResidencyPool's
+// (@nickpaustian/tethys): free first, then least recently used across channels, wants ranked
+// across channels by screen coverage, and a budget scale that is every channel's lodBias.
 export default class PageCache {
   public readonly texture: THREE.DataTexture
+  public readonly tileSize: number
+  public readonly border: number
+  public readonly colorSpace: THREE.ColorSpace
   public readonly slotSize: number
   public readonly slotsPerRow: number
   public readonly capacity: number
   public readonly size: number
+  public readonly residency: ResidencyPool
 
-  private keys: Int32Array
-  private lastUsed: Uint32Array
-  private index: Map<PageKey, number> = new Map()
   private initialised: boolean = false
 
-  constructor({ tileSize, border, atlasSize = 4096, colorSpace = THREE.SRGBColorSpace }: PageCacheOptions) {
+  constructor({ tileSize, border, atlasSize = 4096, colorSpace = THREE.SRGBColorSpace, protectMs = 200, budget = true }: PageCacheOptions) {
+    this.tileSize = tileSize
+    this.border = border
+    this.colorSpace = colorSpace
     this.slotSize = tileSize + border * 2
     // One slot is the floor: the channel then only ever shows its root page
     const slotsPerRow = Math.max(1, Math.floor(atlasSize / this.slotSize))
@@ -33,9 +44,15 @@ export default class PageCache {
     this.slotsPerRow = slotsPerRow
     this.capacity = slotsPerRow * slotsPerRow
     this.size = this.slotSize * slotsPerRow
-
-    this.keys = new Int32Array(this.capacity).fill(-1)
-    this.lastUsed = new Uint32Array(this.capacity)
+    // The scale moves half a level up and a quarter down at a time, to at most four levels
+    this.residency = new ResidencyPool({
+      slots: this.capacity,
+      protectMs,
+      budget,
+      raiseBy: Math.SQRT2,
+      easeBy: 2 ** 0.25,
+      maxScale: 2 ** 4,
+    })
 
     this.texture = new THREE.DataTexture(
       new Uint8Array(this.size * this.size * 4),
@@ -63,91 +80,17 @@ export default class PageCache {
     this.initialised = true
   }
 
+  public fits(tileSize: number, border: number, colorSpace: THREE.ColorSpace): boolean {
+    return tileSize === this.tileSize && border === this.border && colorSpace === this.colorSpace
+  }
+
   public get memoryBytes(): number {
     return this.size * this.size * 4
   }
 
-  public get(key: PageKey): number {
-    return this.index.get(key) ?? -1
-  }
-
-  public has(key: PageKey): boolean {
-    return this.index.has(key)
-  }
-
-  public get residentCount(): number {
-    return this.index.size
-  }
-
-  // Page held by a slot, or -1 when free
-  public slotKey(slot: number): PageKey | -1 {
-    return this.keys[slot]
-  }
-
-  // Slots a new tile could take right now: free ones plus evictable ones
-  public availableSlots(minIdleFrame: number, isProtected: (key: PageKey) => boolean): number {
-    let count = 0
-    for (let i = 0; i < this.capacity; i++) {
-      const resident = this.keys[i]
-      if (resident === -1) count++
-      else if (this.lastUsed[i] < minIdleFrame && !isProtected(resident)) count++
-    }
-    return count
-  }
-
-  public touch(key: PageKey, frame: number): void {
-    const slot = this.index.get(key)
-    if (slot !== undefined) this.lastUsed[slot] = frame
-  }
-
-  // Returns the slot now holding `key` and the key it displaced, or null when every slot
-  // is protected (used since `minIdleFrame`) and nothing can be evicted.
-  public allocate(
-    key: PageKey,
-    frame: number,
-    minIdleFrame: number,
-    isProtected: (key: PageKey) => boolean
-  ): { slot: number; evicted: PageKey | -1 } | null {
-    const existing = this.index.get(key)
-    if (existing !== undefined) {
-      this.lastUsed[existing] = frame
-      return { slot: existing, evicted: -1 }
-    }
-
-    let slot = -1
-    let evicted: PageKey | -1 = -1
-    let oldest = Infinity
-
-    for (let i = 0; i < this.capacity; i++) {
-      const resident = this.keys[i]
-      if (resident === -1) {
-        slot = i
-        evicted = -1
-        break
-      }
-      const used = this.lastUsed[i]
-      if (used >= minIdleFrame || isProtected(resident)) continue
-      if (used < oldest) {
-        oldest = used
-        slot = i
-        evicted = resident
-      }
-    }
-
-    if (slot === -1) return null
-    if (evicted !== -1) this.index.delete(evicted)
-
-    this.keys[slot] = key
-    this.lastUsed[slot] = frame
-    this.index.set(key, slot)
-    return { slot, evicted }
-  }
-
-  public release(key: PageKey): void {
-    const slot = this.index.get(key)
-    if (slot === undefined) return
-    this.index.delete(key)
-    this.keys[slot] = -1
+  // Levels every channel in the cache adds to its lod bias to fit; 0 when everything wanted fits
+  public get lodBias(): number {
+    return Math.log2(this.residency.scale)
   }
 
   public slotPosition(slot: number): { x: number; y: number } {
@@ -184,7 +127,5 @@ export default class PageCache {
 
   public dispose(): void {
     this.texture.dispose()
-    this.index.clear()
-    this.keys.fill(-1)
   }
 }
