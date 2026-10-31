@@ -32,7 +32,7 @@ describe("AtlasPool", () => {
     pool.dispose()
   })
 
-  it("takes the least recently used slot from another texture, never its root, and frees a texture's slots when it goes", () => {
+  it("takes the least recently used slot from another texture, or a protected one worth less than the want, never its root, and frees a texture's slots when it goes", () => {
     // 1024 / 264 holds 3 x 3 slots
     const pool = new AtlasPool({ atlasSize: 1024, protectMs: 100 })
     const a = channel(pool)
@@ -46,12 +46,17 @@ describe("AtlasPool", () => {
     expect(a.pageTable.isResident(rootKey(manifest))).toBe(true)
     expect(a.pageTable.residentCount).toBe(7)
     expect(b.pageTable.residentCount).toBe(2)
-    // Both textures' pages in a recent cut: nothing can move
-    for (const key of [...a.pageTable.residentKeys()]) a.touch(key, 520)
+    // Both textures' pages in a recent cut: only a want worth more than 1.5 x a page of a's moves
+    for (const key of [...a.pageTable.residentKeys()]) a.touch(key, 520, 10)
     expect(b.offer([{ priority: 2 }, { priority: 1 }], 0, 550)).toEqual([])
+    expect(b.offer([{ priority: 20 }, { priority: 2 }], 0, 560)).toEqual([{ priority: 20 }])
+    b.wantedAt.set(pageKey(1, 1, 0), 20)
+    expect(land(b, [pageKey(1, 1, 0)], 570)).toBe(1)
+    expect(a.pageTable.residentCount).toBe(6)
+    expect(a.pageTable.isResident(rootKey(manifest))).toBe(true)
 
     a.dispose()
-    expect(pool.stats.caches[0]).toMatchObject({ channels: 1, freeSlots: 7 })
+    expect(pool.stats.caches[0]).toMatchObject({ channels: 1, freeSlots: 6 })
     expect(b.offer([{ priority: 2 }, { priority: 1 }], 0, 600)).toHaveLength(2)
     b.dispose()
     pool.dispose()

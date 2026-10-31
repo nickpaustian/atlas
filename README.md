@@ -65,7 +65,7 @@ Any built-in material works: `attach` expands the three chunk that samples each 
 
 ### Several textures, one budget
 
-Virtual textures given one `AtlasPool` share its atlases, one for each tile size, border and colour space they use (usually one for colour maps and one for data maps), so a scene's textures stream into one memory budget: a texture far away needs a tile or two, one up close takes what it needs from the same atlas. Requests are ranked across the textures by screen coverage, a slot is taken from whichever texture used it least recently (never a root page), and the atlas's lod bias coarsens every texture in it evenly when the scene wants more than fits. Disposing a texture frees its slots for the rest. Each texture keeps its own feedback pass and page table.
+Virtual textures given one `AtlasPool` share its atlases, one for each tile size, border and colour space they use (usually one for colour maps and one for data maps), so a scene's textures stream into one memory budget: a texture far away needs a tile or two, one up close takes what it needs from the same atlas. Requests are ranked across the textures by screen coverage. A slot is taken from whichever texture used it least recently, or, when every slot is in use, from another texture whose page there is worth well under the request (by coverage, a margin of 1.5), never a root page, so a texture that joins a full atlas gets its share at once. The atlas's lod bias coarsens every texture in it evenly when the scene wants more than fits. Disposing a texture frees its slots for the rest. Each texture keeps its own feedback pass and page table.
 
 ```ts
 import { AtlasPool, VirtualTexture, loadTileSource } from "@nickpaustian/atlas"

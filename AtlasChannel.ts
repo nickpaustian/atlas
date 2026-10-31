@@ -79,6 +79,9 @@ export default class AtlasChannel {
   public readonly pageTable: PageTable
   // Downloaded tiles waiting for a slot, filled by the scheduler
   public readonly loaded: LoadedPage[] = []
+  // The priority each page not resident was last wanted at, which it claims a slot with when it
+  // lands; restated every feedback pass
+  public readonly wantedAt: Map<PageKey, number> = new Map()
   public readonly uniforms: Record<string, THREE.IUniform>
   // How many levels coarser than the reference this channel's level 0 is
   public readonly offset: number
@@ -194,10 +197,11 @@ export default class AtlasChannel {
     return this.keyOf.get(slot) ?? -1
   }
 
-  // Keeps a resident page's slot from being taken for protectMs
-  public touch(key: PageKey, now: number): void {
+  // Keeps a resident page's slot from being taken for protectMs, except by another texture's
+  // want worth more than `value`
+  public touch(key: PageKey, now: number, value?: number): void {
     const slot = this.slotOf.get(key)
-    if (slot !== undefined) this.cache.residency.touch(slot, now)
+    if (slot !== undefined) this.cache.residency.touch(slot, now, value)
   }
 
   // Of what this channel wants, what its atlas can take now, ranked with every other channel
@@ -227,7 +231,7 @@ export default class AtlasChannel {
         this.touch(key, now)
         continue
       }
-      const slot = this.cache.residency.allocate(this.owner, now)
+      const slot = this.cache.residency.allocate(this.owner, now, key === this.root ? Infinity : this.wantedAt.get(key) ?? 0)
       if (slot === -1) {
         image.close()
         scheduler.dropped(this, key, frame)

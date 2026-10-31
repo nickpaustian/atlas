@@ -360,13 +360,16 @@ export default class VirtualTexture {
 
       const candidates: Array<{ key: PageKey; priority: number; direct: boolean }> = []
       let pendingHere = 0
+      channel.wantedAt.clear()
       for (const [key, entry] of wants) {
+        // A resident page is worth what it would be asked for again with, a level's gap once gone
         if (channel.pageTable.isResident(key)) {
-          channel.touch(key, now)
+          channel.touch(key, now, entry.coverage * 4 * this.centreWeight(entry))
           continue
         }
         const gap = channel.shownLevel(key) - pageLevel(key)
         const priority = entry.coverage * (1 + gap) * (1 + gap) * this.centreWeight(entry)
+        channel.wantedAt.set(key, priority)
         if (this.scheduler.has(channel, key)) {
           this.scheduler.want(channel, key, priority, entry.direct, this.pass)
           pendingHere++
