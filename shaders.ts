@@ -101,6 +101,7 @@ uniform vec2 atlasPageGrid;
 uniform float atlasMaxLevel;
 uniform float atlasLodBias;
 uniform float atlasFlipV;
+uniform float atlasFeedbackId;   // the member of the pass drawing, as alpha
 varying vec2 vUv;
 
 float atlasLod( vec2 uv ) {
@@ -114,6 +115,6 @@ void main() {
   float level = clamp( floor( atlasLod( vUv ) ), 0.0, atlasMaxLevel );
   vec2 pages = max( floor( atlasPageGrid / exp2( level ) ), vec2( 1.0 ) );
   vec2 page = floor( vec2( vUv.x, mix( vUv.y, 1.0 - vUv.y, atlasFlipV ) ) * pages );
-  gl_FragColor = vec4( page / 255.0, level / 255.0, 1.0 );
+  gl_FragColor = vec4( page / 255.0, level / 255.0, atlasFeedbackId );
 }
 `

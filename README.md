@@ -65,7 +65,7 @@ Any built-in material works: `attach` expands the three chunk that samples each 
 
 ### Several textures, one budget
 
-Virtual textures given one `AtlasPool` share its atlases, one for each tile size, border and colour space they use (usually one for colour maps and one for data maps), so a scene's textures stream into one memory budget: a texture far away needs a tile or two, one up close takes what it needs from the same atlas. Requests are ranked across the textures by screen coverage, in one pass a frame when the atlas settles (on its own, as a new frame's first post arrives). A slot is taken from whichever texture used it least recently, or, when every slot is in use, from another texture whose page there is worth well under the request (by coverage, a margin of 1.5), never a root page, so a texture that joins a full atlas gets its share at once. A tile taken that way fades out first, the landing dissolve run backwards over `fadeMs`, while the claimant's tile waits in its queue, so the change shows as a dissolve rather than a pop. The atlas's lod bias coarsens every texture in it evenly when the scene wants more than fits. Disposing a texture frees its slots for the rest. Each texture keeps its own feedback pass and page table.
+Virtual textures given one `AtlasPool` share its atlases, one for each tile size, border and colour space they use (usually one for colour maps and one for data maps), so a scene's textures stream into one memory budget: a texture far away needs a tile or two, one up close takes what it needs from the same atlas. Requests are ranked across the textures by screen coverage, in one pass a frame when the atlas settles (on its own, as a new frame's first post arrives). A slot is taken from whichever texture used it least recently, or, when every slot is in use, from another texture whose page there is worth well under the request (by coverage, a margin of 1.5), never a root page, so a texture that joins a full atlas gets its share at once. A tile taken that way fades out first, the landing dissolve run backwards over `fadeMs`, while the claimant's tile waits in its queue, so the change shows as a dissolve rather than a pop. The atlas's lod bias coarsens every texture in it evenly when the scene wants more than fits. Disposing a texture frees its slots for the rest. Each texture keeps its own page table; the textures share the pool's one feedback pass (`atlasPool.feedback`), each drawing with its own feedback material and writing its index into the pixels, so however many textures there are they cost one low-resolution render and one readback, decoded for all of them, and one turn of the frame (see Tethys's `ReadbackGate`). With 6 textured masks that is 108 feedback renders in 8 s instead of 681, 0.18 ms of GPU time a frame instead of 0.81, and the freed turns go to Theia's visibility pass (642 passes instead of 348); what each texture's feedback finds is unchanged. A pass takes up to 254 textures. One pool serves one scene and camera.
 
 ```ts
 import { AtlasPool, VirtualTexture, loadTileSource } from "@nickpaustian/atlas"
@@ -75,7 +75,7 @@ const statue = new VirtualTexture({ source: await loadTileSource("/tiles/statue"
 const plinth = new VirtualTexture({ source: await loadTileSource("/tiles/plinth"), atlasPool })
 
 atlasPool.stats   // per atlas: channels, capacity, freeSlots, lodBias, memory
-atlasPool.dispose()   // once its textures are disposed
+atlasPool.dispose(renderer)   // once its textures are disposed; the renderer frees the feedback's pixel buffers
 ```
 
 | option | default | meaning |
@@ -84,6 +84,7 @@ atlasPool.dispose()   // once its textures are disposed
 | `protectMs` | 200 | milliseconds a slot used by any texture's feedback stays safe from being taken |
 | `budget` | true | pick coarser pages on every texture in an atlas while it cannot hold what they want |
 | `yieldMs` | 300 | when another texture claims a tile in use, milliseconds its texture keeps it, fading it out over the tile beneath, before the slot goes; a little over `fadeMs` |
+| `feedbackScale`, `feedbackOccluders`, `feedbackJitter` | 8, true, true | the shared feedback pass's, as the texture options of the same names (which a texture in a pool ignores) |
 
 The slot bookkeeping is Tethys's `ResidencyPool`, which Theia uses for geometry pages too.
 

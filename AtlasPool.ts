@@ -1,5 +1,6 @@
 import * as THREE from "three"
 import PageCache from "./PageCache.js"
+import FeedbackPass from "./FeedbackPass.js"
 
 export interface AtlasPoolOptions {
   // Largest each square atlas may be, in texels; one atlas per tile size, border and colour
@@ -11,6 +12,11 @@ export interface AtlasPoolOptions {
   budget?: boolean
   // Milliseconds a texture keeps a tile another has claimed, fading it out first. Default 300
   yieldMs?: number
+  // The one feedback pass every texture in the pool draws into (in place of each texture's
+  // feedbackScale, feedbackOccluders and feedbackJitter)
+  feedbackScale?: number
+  feedbackOccluders?: boolean
+  feedbackJitter?: boolean
 }
 
 export interface AtlasPoolStats {
@@ -38,12 +44,15 @@ export default class AtlasPool {
   private readonly yieldMs: number | undefined
   private readonly caches: PageCache[] = []
   private disposed: boolean = false
+  // Shared by every texture in the pool, so they cost one render, readback and turn between them
+  public readonly feedback: FeedbackPass
 
-  constructor({ atlasSize = 4096, protectMs, budget, yieldMs }: AtlasPoolOptions = {}) {
+  constructor({ atlasSize = 4096, protectMs, budget, yieldMs, feedbackScale, feedbackOccluders, feedbackJitter }: AtlasPoolOptions = {}) {
     this.atlasSize = atlasSize
     this.protectMs = protectMs
     this.budget = budget
     this.yieldMs = yieldMs
+    this.feedback = new FeedbackPass({ scale: feedbackScale, occluders: feedbackOccluders, jitter: feedbackJitter })
   }
 
   // The cache for tiles of this shape, made on first use
@@ -71,10 +80,12 @@ export default class AtlasPool {
     return { caches, memoryBytes: caches.reduce((n, c) => n + c.memoryBytes, 0) }
   }
 
-  // Frees every atlas; dispose the textures using them first
-  public dispose(): void {
+  // Frees every atlas and the feedback pass (its pixel buffers given the renderer); dispose the
+  // textures using them first
+  public dispose(renderer?: THREE.WebGLRenderer): void {
     this.disposed = true
     for (const cache of this.caches) cache.dispose()
     this.caches.length = 0
+    this.feedback.dispose(renderer)
   }
 }

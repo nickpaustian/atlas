@@ -1,7 +1,7 @@
 import * as THREE from "three"
 import AtlasChannel, { type ChannelName, type ChannelOptions, type ChannelStats } from "./AtlasChannel.js"
 import type AtlasPool from "./AtlasPool.js"
-import FeedbackPass, { type PageCoverage } from "./FeedbackPass.js"
+import FeedbackPass, { type FeedbackMember, type PageCoverage } from "./FeedbackPass.js"
 import type { PoolClient } from "./pool.js"
 import TileScheduler, { type SchedulerOptions, type SchedulerStats } from "./TileScheduler.js"
 import {
@@ -38,7 +38,8 @@ export interface VirtualTextureOptions {
   // main factor; position mostly breaks ties. 0 ignores position, 1 (default) makes a centre
   // page worth about 1.25 corner pages of the same size, 4 makes it worth about two
   centreBias?: number
-  // Feedback renders at 1/scale of the viewport in each axis
+  // Feedback renders at 1/scale of the viewport in each axis. With atlasPool, the pool's
+  // feedback options apply instead of this and the next two
   feedbackScale?: number
   // Draw the scene's other opaque meshes into the feedback's depth first, so a texture hidden
   // behind them asks for nothing there. Default on
@@ -95,7 +96,11 @@ export default class VirtualTexture {
   // The largest channel: its page grid is what feedback requests are expressed in
   public readonly reference: AtlasChannel
   public readonly manifest: TileManifest
+  // The pass this texture's meshes draw into: the AtlasPool's when given one, shared with the
+  // pool's other textures, otherwise its own
   public readonly feedback: FeedbackPass
+  private readonly feedbackMember: FeedbackMember
+  private readonly ownsFeedback: boolean
   public readonly scheduler: TileScheduler
   // Shared uniforms only; each channel carries its own
   public readonly uniforms: Record<string, THREE.IUniform>
@@ -171,7 +176,9 @@ export default class VirtualTexture {
       atlasDebugTint: { value: 0 },
     }
 
-    this.feedback = new FeedbackPass(this.manifest, this.uniforms, { scale: feedbackScale, occluders: feedbackOccluders, jitter: feedbackJitter })
+    this.ownsFeedback = !atlasPool
+    this.feedback = atlasPool ? atlasPool.feedback : new FeedbackPass({ scale: feedbackScale, occluders: feedbackOccluders, jitter: feedbackJitter })
+    this.feedbackMember = this.feedback.join(this.manifest, this.uniforms, this.meshes)
     this.scheduler = new TileScheduler(pool ? { ...scheduler, pool } : scheduler)
     this.detailCap = detailCap
   }
@@ -268,7 +275,7 @@ export default class VirtualTexture {
   private applyLodBias(): void {
     const bias = this.ownLodBias + this.budgetBias
     this.uniforms.atlasLodBias.value = bias
-    this.feedback.setLodBias(bias)
+    this.feedback.setLodBias(this.feedbackMember, bias)
   }
 
   // Milliseconds a landed tile dissolves in over the page it replaced, on every channel
@@ -316,12 +323,14 @@ export default class VirtualTexture {
 
     // The readback of an earlier feedback render is collected once the GPU has finished it; a
     // new one starts feedbackInterval frames after the last when none is in flight
-    const ready = this.feedback.collect(renderer)
+    // (a pass shared through an AtlasPool decodes for every texture at its first collect)
+    this.feedback.collect(renderer)
+    const ready = this.feedback.take(this.feedbackMember)
     if (ready) this.collectRequests(ready)
     if (this.meshes.size > 0 && this.frame - this.feedbackFrame >= this.feedbackInterval && !this.feedback.inFlight) {
-      const now = this.feedback.render(renderer, scene, camera, this.meshes)
       // Not rendered when another pass had the frame's turn: asked again next frame
-      if (now || this.feedback.inFlight) this.feedbackFrame = this.frame
+      if (this.feedback.render(renderer, scene, camera)) this.feedbackFrame = this.frame
+      const now = this.feedback.take(this.feedbackMember)
       if (now) this.collectRequests(now)
     }
 
@@ -436,7 +445,8 @@ export default class VirtualTexture {
   public dispose(renderer?: THREE.WebGLRenderer): void {
     for (const mesh of [...this.meshes]) this.detach(mesh)
     this.scheduler.dispose()
-    this.feedback.dispose(renderer)
+    this.feedback.leave(this.feedbackMember)
+    if (this.ownsFeedback) this.feedback.dispose(renderer)
     for (const channel of this.channels.values()) channel.dispose()
     this.channels.clear()
   }
