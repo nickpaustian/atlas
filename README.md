@@ -36,7 +36,7 @@ function render() {
 }
 ```
 
-The virtual texture is padded so its page grid is a power of two; `vt.contentUvRect` gives the UV rectangle of the real image if the geometry should only show that part. Call `vt.detach(mesh)` to restore the original material (and geometry, if `triangleTint` replaced it) and `vt.dispose()` to detach everything, abort pending fetches and release the GPU textures.
+The virtual texture is padded so its page grid is a power of two; `vt.contentUvRect` gives the UV rectangle of the real image if the geometry should only show that part. Call `vt.detach(mesh)` to restore the original material (and geometry, if `triangleTint` replaced it) and `vt.dispose(renderer)` to detach everything, abort pending fetches and release the GPU textures and the feedback's pixel buffers.
 
 `loadTileSource(url, { fetch })` takes a fetch-shaped function for the manifest and every tile request, so a host can add headers, sign URLs or route through a proxy; a custom `TileSource` can expose the same `fetch` property. Tile URLs carry the manifest's `build` token as a query string, so tiles can be served with a long cache lifetime and a rebuild is never served stale.
 
@@ -101,7 +101,8 @@ The slot bookkeeping is Tethys's `ResidencyPool`, which Theia uses for geometry 
 | `centreBias` | 1 | how much closeness to the screen centre counts when pages compete for slots. Screen coverage is the main factor and position mostly breaks ties: 1 makes a centre page worth about 1.25 corner pages of the same size, 4 about two, 0 ignores position |
 | `flipV` | true | three's own geometry puts v = 0 at the image bottom; pass `false` for glTF meshes, whose UVs put it at the top |
 | `feedbackScale` | 8 | the feedback target is the viewport divided by this in each axis |
-| `feedbackInterval` | 2 | frames between feedback passes |
+| `feedbackInterval` | 2 | frames between feedback passes; one starts only once the last one's readback is in |
+| `feedbackOccluders` | true | draw the scene's other opaque meshes into the feedback's depth first, so pixels they hide stop asking for tiles |
 | `uploadsPerFrame` | 8 | atlas uploads per frame per channel |
 | `uploadBudgetMs` | 2 | milliseconds of main-thread time a frame may spend on uploads across the channels; at least one tile lands a frame on each, the rest wait their turn, so a burst after a zoom cannot stall a frame |
 | `fadeMs` | 250 | milliseconds a landed tile dissolves in over the page it replaced, so a level change is a blend rather than a pop; `0` switches at once. A live field |
@@ -174,7 +175,7 @@ Both use the same ramp, `levelColor(t)` in JS and `atlasLevelColor(t)` in GLSL.
 ## How it works
 
 1. **Tile pyramid** (offline). The build tool writes the padded pyramid described above.
-2. **Feedback pass** (every `feedbackInterval` frames). The attached meshes are rendered alone at `1/feedbackScale` resolution with a shader that outputs, per pixel, the page it wants: page x, page y and mip level, derived from the screen-space derivatives of the virtual UVs. The result is read back and decoded into a set of page keys.
+2. **Feedback pass** (every `feedbackInterval` frames). At `1/feedbackScale` resolution, the scene's other opaque meshes are drawn into depth, then the attached meshes with a shader that outputs, per pixel, the page it wants: page x, page y and mip level, derived from the screen-space derivatives of the virtual UVs. So a texture hidden behind another object asks for nothing there. The result is read back through a pixel pack buffer behind a fence, collected a frame or two later so the frame never waits on the GPU, and decoded into a set of page keys.
 3. **Scheduler.** One queue for every channel with a shared concurrency budget. Each feedback pass restates what is wanted; anything not restated is dropped from the queue, and an in-flight fetch that stays unwanted past a grace period is aborted unless it is already mostly downloaded. A page's priority is its screen coverage, times the square of the quality gap it would close, times closeness to the screen centre, so a region drawing three levels too coarse outranks one drawing one level too coarse. An ancestor accumulates the coverage of every wanted page beneath it, so it wins while nothing covers that area and loses once a reasonable fallback is resident. Requests are capped to the slots the channel's atlas can give, ranked with the other textures sharing it, and a tile the cache could not take is not asked for again for a cooldown. Bodies are streamed so progress is known, direct pages use the fetch priority hint `high` and ancestors `low`, and tiles are decoded with `createImageBitmap`.
 4. **Page cache.** A square atlas of equal slots. Loaded tiles are uploaded into a slot with `texSubImage2D` on the raw context, which touches nothing else, as many a frame as the upload budget allows. Slots are reused least-recently-used first, across every texture sharing the atlas, once out of use for `protectMs`, and no texture's root page is ever evicted. When the atlas stays full while pages are still wanted, the level asked for is biased coarser until the cut fits, and eased back as room returns.
 5. **Page table.** One mip level per page level. Each texel names the atlas slot of the finest resident page covering that virtual page, at that level or coarser, with how far that page has faded in since it landed in alpha. It is rebuilt on the CPU whenever residency changes or a page is still fading, and re-uploaded as a tiny data texture with explicit mip levels.
@@ -186,8 +187,8 @@ Both use the same ramp, `levelColor(t)` in JS and `atlasLevelColor(t)` in GLSL.
 - One `VirtualTexture` per object, and one UV set. Packing several images into one virtual canvas is a build-time job.
 - Page coordinates travel through an RGBA8 feedback target, so a level can have at most 256 pages a side (65 536 texels at 256 px tiles).
 - No trilinear blend between levels: a level change dissolves over `fadeMs` and is then a hard switch, softened only by the border filtering.
-- Meshes that are not attached are hidden during the feedback pass, so geometry occluding a virtual-textured surface does not stop its tiles being requested.
-- The feedback readback is synchronous. The target is small, but it still stalls the pipeline on the frames it runs.
+- Transparent meshes, lines, points and sprites are hidden during the feedback pass, so they never hide a surface's tiles.
+- Current Chrome reads a pixel pack buffer back with a synchronous call to its GPU process and logs a performance warning for each read, even after the fence has signalled ([Chromium issue 558254911](https://issuetracker.google.com/issues/558254911)). The read usually takes a fraction of a millisecond but can wait for the GPU process when it is busy.
 - Tiles keep alpha. An image cut out on a transparent background needs a material with `transparent: true` or an `alphaTest`, or the margin draws black.
 - On a lost WebGL context three restores the empty atlas, not the tiles; residency should be reset by recreating the `VirtualTexture`.
 - The tile format may change before 1.0.

@@ -5,6 +5,11 @@ import { feedbackFragmentShader, feedbackVertexShader } from "./shaders.js"
 export interface FeedbackPassOptions {
   // Feedback is rendered at 1/scale of the viewport in each axis
   scale?: number
+  // Read the pixels back synchronously, stalling until the GPU is done (for comparison only)
+  sync?: boolean
+  // Draw the scene's other opaque meshes into depth first, so pixels they hide stop asking for
+  // pages. Default on
+  occluders?: boolean
 }
 
 export interface PageCoverage {
@@ -16,13 +21,24 @@ export interface PageCoverage {
 }
 
 // Renders the registered meshes at low resolution with a shader that outputs the page each
-// pixel wants, reads the result back and decodes it into a set of page keys.
+// pixel wants, reads the result back and decodes it into a set of page keys. The scene's other
+// opaque meshes go into depth first, so a texture hidden behind something asks for nothing
+// there. The readback goes through a pixel pack buffer behind a fence and is collected a frame
+// or two later, so a busy GPU never stalls the frame.
 export default class FeedbackPass {
   public readonly target: THREE.WebGLRenderTarget
   public readonly material: THREE.ShaderMaterial
   public scale: number
+  public sync: boolean
+  public occluders: boolean
 
   private buffer: Uint8Array = new Uint8Array(0)
+  private pending: { pbo: WebGLBuffer; fence: WebGLSync } | null = null
+  private pbos: WebGLBuffer[] = []
+  private pboSize: number = 0
+  private renders: number = 0
+  // Depth-only stand-ins for other meshes' materials, one per side
+  private depthMaterials: Map<THREE.Side, THREE.MeshBasicMaterial> = new Map()
   private width: number = 1
   private height: number = 1
   // Wanted pages with how much of the screen each covered and where
@@ -32,10 +48,12 @@ export default class FeedbackPass {
   constructor(
     manifest: TileManifest,
     uniforms: Record<string, THREE.IUniform>,
-    { scale = 8 }: FeedbackPassOptions = {}
+    { scale = 8, sync = false, occluders = true }: FeedbackPassOptions = {}
   ) {
     this.manifest = manifest
     this.scale = scale
+    this.sync = sync
+    this.occluders = occluders
     this.target = new THREE.WebGLRenderTarget(1, 1, {
       minFilter: THREE.NearestFilter,
       magFilter: THREE.NearestFilter,
@@ -75,27 +93,37 @@ export default class FeedbackPass {
     this.buffer = new Uint8Array(w * h * 4)
   }
 
-  // Swaps the meshes' materials for the feedback material, renders them alone, restores
+  // A readback in flight: render starts nothing more until it is collected
+  public get inFlight(): boolean {
+    return this.pending !== null
+  }
+
+  // Renders the feedback and starts its readback; with `sync` it is read and decoded at once and
+  // returned, otherwise `collect` returns it once the GPU is done. Returns null when nothing is
+  // ready, including while a readback is still in flight
   public render(
     renderer: THREE.WebGLRenderer,
     scene: THREE.Scene,
     camera: THREE.Camera,
     meshes: Iterable<THREE.Mesh>
-  ): Map<PageKey, PageCoverage> {
+  ): Map<PageKey, PageCoverage> | null {
+    if (this.pending) return null
     const size = renderer.getSize(new THREE.Vector2())
     this.setSize(size.x, size.y)
 
+    const members = new Set<THREE.Mesh>(meshes)
     const swapped: Array<{ mesh: THREE.Mesh; material: THREE.Material | THREE.Material[] }> = []
     const hidden: THREE.Object3D[] = []
-    const members = new Set<THREE.Mesh>(meshes)
-
-    for (const mesh of members) {
-      swapped.push({ mesh, material: mesh.material })
-      mesh.material = this.material
-    }
-    // Anything else that draws (lines, points, sprites, other meshes) would be decoded as pages
+    const occluding: THREE.Mesh[] = []
+    // Anything else that draws (lines, points, sprites, see-through meshes) would be decoded as
+    // pages or hide what it does not; opaque meshes become depth-only occluders
     scene.traverse((object) => {
-      if (isRenderable(object) && !members.has(object as THREE.Mesh) && object.visible) {
+      if (!isRenderable(object) || members.has(object as THREE.Mesh) || !object.visible) return
+      if (this.occluders && isOpaqueMesh(object)) {
+        occluding.push(object)
+        swapped.push({ mesh: object, material: object.material })
+        object.material = this.depthMaterial(sideOf(object.material))
+      } else {
         object.visible = false
         hidden.push(object)
       }
@@ -112,21 +140,91 @@ export default class FeedbackPass {
 
     renderer.setRenderTarget(this.target)
     renderer.setClearColor(0x000000, 0)
-    renderer.autoClear = true
     renderer.clear()
+    renderer.autoClear = false
+    // Occluders first, members hidden, so a member drawn behind one fails the depth test rather
+    // than writing its page before the occluder's depth arrives
+    const memberVisibility = [...members].map((mesh) => mesh.visible)
+    if (occluding.length > 0) {
+      for (const mesh of members) mesh.visible = false
+      renderer.render(scene, camera)
+      ;[...members].forEach((mesh, i) => (mesh.visible = memberVisibility[i]))
+    }
+    for (const mesh of occluding) mesh.visible = false
+    for (const mesh of members) {
+      swapped.push({ mesh, material: mesh.material })
+      mesh.material = this.material
+    }
     renderer.render(scene, camera)
-    renderer.readRenderTargetPixels(this.target, 0, 0, this.width, this.height, this.buffer)
+    this.renders++
+
+    let result: Map<PageKey, PageCoverage> | null = null
+    if (this.sync) {
+      renderer.readRenderTargetPixels(this.target, 0, 0, this.width, this.height, this.buffer)
+      result = this.decode()
+    } else {
+      // The target's framebuffer is bound: read into a pixel pack buffer and fence it
+      const gl = renderer.getContext() as WebGL2RenderingContext
+      const pbo = this.acquirePbo(gl)
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo)
+      gl.readPixels(0, 0, this.width, this.height, gl.RGBA, gl.UNSIGNED_BYTE, 0)
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null)
+      const fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0)!
+      gl.flush()
+      this.pending = { pbo, fence }
+    }
 
     renderer.setRenderTarget(previousTarget)
     renderer.setClearColor(previousClear, previousAlpha)
     renderer.autoClear = previousAutoClear
 
+    for (const mesh of occluding) mesh.visible = true
+    ;[...members].forEach((mesh, i) => (mesh.visible = memberVisibility[i]))
     for (const { mesh, material } of swapped) mesh.material = material
     for (const object of hidden) object.visible = true
     scene.background = previousBackground
     scene.environment = previousEnvironment
+    return result
+  }
 
+  // The wanted pages from a readback once the GPU has finished it, or null
+  public collect(renderer: THREE.WebGLRenderer): Map<PageKey, PageCoverage> | null {
+    const pending = this.pending
+    if (!pending) return null
+    const gl = renderer.getContext() as WebGL2RenderingContext
+    if (gl.getSyncParameter(pending.fence, gl.SYNC_STATUS) !== gl.SIGNALED) return null
+    gl.deleteSync(pending.fence)
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pending.pbo)
+    gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, this.buffer)
+    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null)
+    this.pending = null
     return this.decode()
+  }
+
+  private acquirePbo(gl: WebGL2RenderingContext): WebGLBuffer {
+    const bytes = this.buffer.byteLength
+    if (this.pbos.length === 0 || this.pboSize !== bytes) {
+      for (const pbo of this.pbos) gl.deleteBuffer(pbo)
+      this.pbos = []
+      for (let i = 0; i < 2; i++) {
+        const pbo = gl.createBuffer()!
+        gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo)
+        gl.bufferData(gl.PIXEL_PACK_BUFFER, bytes, gl.STREAM_READ)
+        this.pbos.push(pbo)
+      }
+      gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null)
+      this.pboSize = bytes
+    }
+    return this.pbos[this.renders % 2]
+  }
+
+  private depthMaterial(side: THREE.Side): THREE.MeshBasicMaterial {
+    let material = this.depthMaterials.get(side)
+    if (!material) {
+      material = new THREE.MeshBasicMaterial({ colorWrite: false, side })
+      this.depthMaterials.set(side, material)
+    }
+    return material
   }
 
   private decode(): Map<PageKey, PageCoverage> {
@@ -162,10 +260,31 @@ export default class FeedbackPass {
     return this.requested
   }
 
-  public dispose(): void {
+  // Frees the target and materials, and the pixel buffers given the renderer
+  public dispose(renderer?: THREE.WebGLRenderer): void {
+    if (renderer) {
+      const gl = renderer.getContext() as WebGL2RenderingContext
+      for (const pbo of this.pbos) gl.deleteBuffer(pbo)
+      if (this.pending) gl.deleteSync(this.pending.fence)
+    }
+    this.pbos = []
+    this.pending = null
     this.target.dispose()
     this.material.dispose()
+    for (const material of this.depthMaterials.values()) material.dispose()
   }
+}
+
+// A mesh that writes depth and hides what is behind it
+const isOpaqueMesh = (object: THREE.Object3D): object is THREE.Mesh => {
+  if (!(object as THREE.Mesh).isMesh) return false
+  const materials = ([] as THREE.Material[]).concat((object as THREE.Mesh).material)
+  return materials.length > 0 && materials.every((m) => m.visible && !m.transparent && m.depthWrite && m.colorWrite && m.opacity >= 1)
+}
+
+const sideOf = (material: THREE.Material | THREE.Material[]): THREE.Side => {
+  const sides = ([] as THREE.Material[]).concat(material).map((m) => m.side)
+  return sides.includes(THREE.DoubleSide) || new Set(sides).size > 1 ? THREE.DoubleSide : sides[0]
 }
 
 const isRenderable = (object: THREE.Object3D): boolean => {

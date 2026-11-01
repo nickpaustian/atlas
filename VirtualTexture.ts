@@ -40,6 +40,9 @@ export interface VirtualTextureOptions {
   centreBias?: number
   // Feedback renders at 1/scale of the viewport in each axis
   feedbackScale?: number
+  // Draw the scene's other opaque meshes into the feedback's depth first, so a texture hidden
+  // behind them asks for nothing there. Default on
+  feedbackOccluders?: boolean
   // Run the feedback pass every n frames
   feedbackInterval?: number
   // Positive picks coarser pages
@@ -114,6 +117,7 @@ export default class VirtualTexture {
     atlasSize = 4096,
     centreBias = 1,
     feedbackScale = 8,
+    feedbackOccluders = true,
     feedbackInterval = 2,
     lodBias = 0,
     detailCap = 0,
@@ -162,7 +166,7 @@ export default class VirtualTexture {
       atlasDebugTint: { value: 0 },
     }
 
-    this.feedback = new FeedbackPass(this.manifest, this.uniforms, { scale: feedbackScale })
+    this.feedback = new FeedbackPass(this.manifest, this.uniforms, { scale: feedbackScale, occluders: feedbackOccluders })
     this.scheduler = new TileScheduler(pool ? { ...scheduler, pool } : scheduler)
     this.detailCap = detailCap
   }
@@ -305,8 +309,13 @@ export default class VirtualTexture {
       }
     }
 
-    if (this.meshes.size > 0 && this.frame % this.feedbackInterval === 0) {
-      this.collectRequests(this.feedback.render(renderer, scene, camera, this.meshes))
+    // The readback of an earlier feedback render is collected once the GPU has finished it; a
+    // new one starts every feedbackInterval frames when none is in flight
+    const ready = this.feedback.collect(renderer)
+    if (ready) this.collectRequests(ready)
+    if (this.meshes.size > 0 && this.frame % this.feedbackInterval === 0 && !this.feedback.inFlight) {
+      const now = this.feedback.render(renderer, scene, camera, this.meshes)
+      if (now) this.collectRequests(now)
     }
 
     // Each upload reads a tile's pixels and writes them, a fraction of a millisecond; a burst
@@ -416,10 +425,11 @@ export default class VirtualTexture {
     }
   }
 
-  public dispose(): void {
+  // Given the renderer, the feedback's pixel buffers are freed too
+  public dispose(renderer?: THREE.WebGLRenderer): void {
     for (const mesh of [...this.meshes]) this.detach(mesh)
     this.scheduler.dispose()
-    this.feedback.dispose()
+    this.feedback.dispose(renderer)
     for (const channel of this.channels.values()) channel.dispose()
     this.channels.clear()
   }
