@@ -43,6 +43,9 @@ export interface VirtualTextureOptions {
   // Draw the scene's other opaque meshes into the feedback's depth first, so a texture hidden
   // behind them asks for nothing there. Default on
   feedbackOccluders?: boolean
+  // Shift each feedback pass by a different fraction of a feedback pixel, reporting what the last
+  // eight saw together, so surfaces smaller than a feedback pixel are not missed. Default on
+  feedbackJitter?: boolean
   // Run the feedback pass every n frames
   feedbackInterval?: number
   // Positive picks coarser pages
@@ -118,6 +121,7 @@ export default class VirtualTexture {
     centreBias = 1,
     feedbackScale = 8,
     feedbackOccluders = true,
+    feedbackJitter = true,
     feedbackInterval = 2,
     lodBias = 0,
     detailCap = 0,
@@ -166,7 +170,7 @@ export default class VirtualTexture {
       atlasDebugTint: { value: 0 },
     }
 
-    this.feedback = new FeedbackPass(this.manifest, this.uniforms, { scale: feedbackScale, occluders: feedbackOccluders })
+    this.feedback = new FeedbackPass(this.manifest, this.uniforms, { scale: feedbackScale, occluders: feedbackOccluders, jitter: feedbackJitter })
     this.scheduler = new TileScheduler(pool ? { ...scheduler, pool } : scheduler)
     this.detailCap = detailCap
   }

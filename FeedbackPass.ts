@@ -11,6 +11,9 @@ export interface FeedbackPassOptions {
   // Draw the scene's other opaque meshes into depth first, so pixels they hide stop asking for
   // pages. Default on
   occluders?: boolean
+  // Shift each pass by a different fraction of a feedback pixel, reporting what the last eight
+  // saw together, so surfaces smaller than a feedback pixel are not missed for good. Default on
+  jitter?: boolean
 }
 
 export interface PageCoverage {
@@ -26,12 +29,23 @@ export interface PageCoverage {
 // opaque meshes go into depth first, so a texture hidden behind something asks for nothing
 // there. The readback goes through a pixel pack buffer behind a fence and is collected a frame
 // or two later, so a busy GPU never stalls the frame.
+//
+// Each pass is shifted by one of JITTER's offsets, fractions of a feedback pixel from the
+// Halton (2, 3) sequence, so over a cycle every pixel is sampled at eight spread points, and the
+// pages of the last cycle's passes are reported together (each at the largest coverage it had),
+// so a page only some offsets catch stays wanted rather than flickering in and out.
+const JITTER: ReadonlyArray<readonly [number, number]> = [
+  [0, -0.1667], [-0.25, 0.1667], [0.25, -0.3889], [-0.375, -0.0556],
+  [0.125, 0.2778], [-0.125, -0.2778], [0.375, 0.0556], [-0.4375, 0.3889],
+]
+
 export default class FeedbackPass {
   public readonly target: THREE.WebGLRenderTarget
   public readonly material: THREE.ShaderMaterial
   public scale: number
   public sync: boolean
   public occluders: boolean
+  public jitter: boolean
 
   private buffer: Uint8Array = new Uint8Array(0)
   private pending: { pbo: WebGLBuffer; fence: WebGLSync } | null = null
@@ -44,17 +58,21 @@ export default class FeedbackPass {
   private height: number = 1
   // Wanted pages with how much of the screen each covered and where
   private requested: Map<PageKey, PageCoverage> = new Map()
+  // The pages each of the last cycle's passes saw, oldest overwritten
+  private history: Map<PageKey, PageCoverage>[] = JITTER.map(() => new Map())
+  private decodes: number = 0
   private manifest: TileManifest
 
   constructor(
     manifest: TileManifest,
     uniforms: Record<string, THREE.IUniform>,
-    { scale = 8, sync = false, occluders = true }: FeedbackPassOptions = {}
+    { scale = 8, sync = false, occluders = true, jitter = true }: FeedbackPassOptions = {}
   ) {
     this.manifest = manifest
     this.scale = scale
     this.sync = sync
     this.occluders = occluders
+    this.jitter = jitter
     this.target = new THREE.WebGLRenderTarget(1, 1, {
       minFilter: THREE.NearestFilter,
       magFilter: THREE.NearestFilter,
@@ -143,6 +161,7 @@ export default class FeedbackPass {
     renderer.setClearColor(0x000000, 0)
     renderer.clear()
     renderer.autoClear = false
+    const restoreProjection = this.jitter ? this.shift(camera, JITTER[this.renders % JITTER.length]) : null
     // Occluders first, members hidden, so a member drawn behind one fails the depth test rather
     // than writing its page before the occluder's depth arrives
     const memberVisibility = [...members].map((mesh) => mesh.visible)
@@ -157,6 +176,7 @@ export default class FeedbackPass {
       mesh.material = this.material
     }
     renderer.render(scene, camera)
+    restoreProjection?.()
     this.renders++
 
     let result: Map<PageKey, PageCoverage> | null = null
@@ -233,8 +253,27 @@ export default class FeedbackPass {
     return material
   }
 
+  // Moves the camera's projection by `offset` feedback pixels; returns what puts it back
+  private shift(camera: THREE.Camera, [ox, oy]: readonly [number, number]): () => void {
+    const e = camera.projectionMatrix.elements
+    const dx = (2 * ox) / this.width
+    const dy = (2 * oy) / this.height
+    // Orthographic: the translation column; perspective: the column scaled by depth (w = -z)
+    const [ix, iy] = (camera as THREE.OrthographicCamera).isOrthographicCamera ? [12, 13] : [8, 9]
+    const sign = ix === 12 ? 1 : -1
+    const x = e[ix], y = e[iy]
+    e[ix] = x + sign * dx
+    e[iy] = y + sign * dy
+    return () => {
+      e[ix] = x
+      e[iy] = y
+    }
+  }
+
   private decode(): Map<PageKey, PageCoverage> {
+    const seen = this.jitter ? this.history[this.decodes++ % JITTER.length] : this.requested
     this.requested.clear()
+    seen.clear()
     const buffer = this.buffer
     const maxLevel = this.manifest.levels - 1
     const { width, height } = this
@@ -250,18 +289,25 @@ export default class FeedbackPass {
       const pixel = i / 4
       const sx = ((pixel % width) + 0.5) / width * 2 - 1
       const sy = (Math.floor(pixel / width) + 0.5) / height * 2 - 1
-      const entry = this.requested.get(key)
+      const entry = seen.get(key)
       if (entry) {
         entry.x += sx
         entry.y += sy
         entry.pixels++
       } else {
-        this.requested.set(key, { pixels: 1, x: sx, y: sy })
+        seen.set(key, { pixels: 1, x: sx, y: sy })
       }
     }
-    for (const entry of this.requested.values()) {
+    for (const entry of seen.values()) {
       entry.x /= entry.pixels
       entry.y /= entry.pixels
+    }
+    if (!this.jitter) return seen
+    for (const pass of this.history) {
+      for (const [key, coverage] of pass) {
+        const kept = this.requested.get(key)
+        if (!kept || kept.pixels < coverage.pixels) this.requested.set(key, coverage)
+      }
     }
     return this.requested
   }
