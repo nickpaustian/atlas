@@ -11,6 +11,9 @@ export interface PageCacheOptions {
   protectMs?: number
   // When the atlas is full and tiles are still wanted, pick coarser pages (see lodBias)
   budget?: boolean
+  // Milliseconds a texture keeps a tile another texture has claimed, fading it out over the
+  // tile beneath before the slot goes; a little over the textures' fadeMs. Default 300
+  yieldMs?: number
 }
 
 // The physical texture: a square atlas of equal slots, each holding one bordered tile, shared
@@ -31,7 +34,7 @@ export default class PageCache {
 
   private initialised: boolean = false
 
-  constructor({ tileSize, border, atlasSize = 4096, colorSpace = THREE.SRGBColorSpace, protectMs = 200, budget = true }: PageCacheOptions) {
+  constructor({ tileSize, border, atlasSize = 4096, colorSpace = THREE.SRGBColorSpace, protectMs = 200, budget = true, yieldMs = 300 }: PageCacheOptions) {
     this.tileSize = tileSize
     this.border = border
     this.colorSpace = colorSpace
@@ -49,6 +52,7 @@ export default class PageCache {
       slots: this.capacity,
       protectMs,
       budget,
+      yieldMs,
       raiseBy: Math.SQRT2,
       easeBy: 2 ** 0.25,
       maxScale: 2 ** 4,

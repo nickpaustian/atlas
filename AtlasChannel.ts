@@ -56,6 +56,9 @@ export interface ChannelSharing {
 }
 
 const srgbChannels: ChannelName[] = ["map", "emissiveMap"]
+// Milliseconds a downloaded tile may wait for a slot another texture is still yielding, before
+// it is dropped and asked for again later
+const LAND_WAIT_MS = 1000
 
 const fallbacks: Record<ChannelName, THREE.Vector4> = {
   map: new THREE.Vector4(0.5, 0.5, 0.5, 1),
@@ -143,6 +146,11 @@ export default class AtlasChannel {
         this.slotOf.delete(key)
         this.pageTable.setEvicted(key)
       },
+      // Another texture claimed the slot: the tile dissolves into the one beneath before it goes
+      yield: (slot) => {
+        const key = this.keyOf.get(slot)
+        if (key !== undefined) this.pageTable.setLeaving(key, performance.now())
+      },
     }
     this.cache.residency.join(this.owner)
     this.pageTable = new PageTable(m, this.cache.slotsPerRow)
@@ -198,8 +206,9 @@ export default class AtlasChannel {
   }
 
   // Keeps a resident page's slot from being taken for protectMs, except by another texture's
-  // want worth more than `value`
+  // want worth more than `value`; a leaving page is not kept
   public touch(key: PageKey, now: number, value?: number): void {
+    if (this.pageTable.isLeaving(key)) return
     const slot = this.slotOf.get(key)
     if (slot !== undefined) this.cache.residency.touch(slot, now, value)
   }
@@ -211,7 +220,9 @@ export default class AtlasChannel {
   }
 
   // Moves downloaded tiles into slots, at most `budget` this frame and at least one, stopping
-  // past `deadline`; re-uploads the page table if residency changed or a page is still fading
+  // past `deadline`, or at a tile still wanted whose slot is being yielded by another texture,
+  // which waits up to LAND_WAIT_MS; re-uploads the page table if residency changed or a page
+  // is still fading
   public uploadLoaded(
     renderer: THREE.WebGLRenderer,
     scheduler: TileScheduler,
@@ -222,16 +233,20 @@ export default class AtlasChannel {
   ): number {
     let uploads = 0
     while (uploads < budget && (uploads === 0 || performance.now() < deadline)) {
-      const page = this.loaded.shift()
+      const page = this.loaded[0]
       if (!page) break
-      const { key, image } = page
-      scheduler.taken(this, key)
+      const { key, image, at = now } = page
       if (this.slotOf.has(key)) {
+        this.loaded.shift()
+        scheduler.taken(this, key)
         image.close()
         this.touch(key, now)
         continue
       }
       const slot = this.cache.residency.allocate(this.owner, now, key === this.root ? Infinity : this.wantedAt.get(key) ?? 0)
+      if (slot === -1 && this.wantedAt.has(key) && now - at < LAND_WAIT_MS) break
+      this.loaded.shift()
+      scheduler.taken(this, key)
       if (slot === -1) {
         image.close()
         scheduler.dropped(this, key, frame)

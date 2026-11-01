@@ -23,7 +23,7 @@ export default class PageTable {
 
   private manifest: TileManifest
   private slotsPerRow: number
-  private resident: Map<PageKey, { slot: number; arrivedAt: number }> = new Map()
+  private resident: Map<PageKey, { slot: number; arrivedAt: number; leavingAt: number }> = new Map()
   private dirty: boolean = true
   // Pages whose fade was still running at the last update, so the next one re-uploads
   private fading: number = 0
@@ -72,8 +72,21 @@ export default class PageTable {
 
   // `now` starts the page's fade; left out, the page is shown at once
   public setResident(key: PageKey, slot: number, now: number = -Infinity): void {
-    this.resident.set(key, { slot, arrivedAt: now })
+    this.resident.set(key, { slot, arrivedAt: now, leavingAt: Infinity })
     this.dirty = true
+  }
+
+  // Starts a resident page fading out over the page beneath it, as it does when fading in
+  // run backwards; its slot is about to go to another texture
+  public setLeaving(key: PageKey, now: number): void {
+    const page = this.resident.get(key)
+    if (!page) return
+    page.leavingAt = now
+    this.dirty = true
+  }
+
+  public isLeaving(key: PageKey): boolean {
+    return (this.resident.get(key)?.leavingAt ?? Infinity) !== Infinity
   }
 
   public setEvicted(key: PageKey): void {
@@ -96,8 +109,9 @@ export default class PageTable {
   }
 
   // Fills every level from the coarsest down, so a page with no tile of its own inherits
-  // its parent's entry. A page younger than `fadeMs` carries its progress in alpha and keeps
-  // the table updating until it is whole. Returns true when the texture was re-uploaded.
+  // its parent's entry. A page younger than `fadeMs`, or leaving, carries its share in alpha and
+  // keeps the table updating until it is whole or gone. Returns true when the texture was
+  // re-uploaded.
   public update(now: number = Infinity, fadeMs: number = 0): boolean {
     if (!this.dirty && this.fading === 0) return false
     this.dirty = false
@@ -114,8 +128,10 @@ export default class PageTable {
 
           if (page !== undefined) {
             const age = now - page.arrivedAt
-            const progress = fadeMs > 0 && age < fadeMs ? age / fadeMs : 1
-            if (progress < 1) this.fading++
+            const arriving = fadeMs > 0 && age < fadeMs ? age / fadeMs : 1
+            const leaving = page.leavingAt === Infinity ? 1 : fadeMs > 0 ? Math.max(0, 1 - (now - page.leavingAt) / fadeMs) : 0
+            const progress = Math.min(arriving, leaving)
+            if (progress < 1 && (page.leavingAt === Infinity || leaving > 0)) this.fading++
             data[offset] = page.slot % this.slotsPerRow
             data[offset + 1] = Math.floor(page.slot / this.slotsPerRow)
             data[offset + 2] = level

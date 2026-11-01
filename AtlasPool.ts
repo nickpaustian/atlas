@@ -9,6 +9,8 @@ export interface AtlasPoolOptions {
   protectMs?: number
   // When an atlas is full and tiles are still wanted, pick coarser pages on every texture in it
   budget?: boolean
+  // Milliseconds a texture keeps a tile another has claimed, fading it out first. Default 300
+  yieldMs?: number
 }
 
 export interface AtlasPoolStats {
@@ -33,13 +35,15 @@ export default class AtlasPool {
   public readonly atlasSize: number
   private readonly protectMs: number | undefined
   private readonly budget: boolean | undefined
+  private readonly yieldMs: number | undefined
   private readonly caches: PageCache[] = []
   private disposed: boolean = false
 
-  constructor({ atlasSize = 4096, protectMs, budget }: AtlasPoolOptions = {}) {
+  constructor({ atlasSize = 4096, protectMs, budget, yieldMs }: AtlasPoolOptions = {}) {
     this.atlasSize = atlasSize
     this.protectMs = protectMs
     this.budget = budget
+    this.yieldMs = yieldMs
   }
 
   // The cache for tiles of this shape, made on first use
@@ -47,7 +51,7 @@ export default class AtlasPool {
     if (this.disposed) throw new Error("Atlas: the atlas pool has been disposed")
     let cache = this.caches.find((c) => c.fits(tileSize, border, colorSpace))
     if (!cache) {
-      cache = new PageCache({ tileSize, border, colorSpace, atlasSize: this.atlasSize, protectMs: this.protectMs, budget: this.budget })
+      cache = new PageCache({ tileSize, border, colorSpace, atlasSize: this.atlasSize, protectMs: this.protectMs, budget: this.budget, yieldMs: this.yieldMs })
       this.caches.push(cache)
     }
     return cache

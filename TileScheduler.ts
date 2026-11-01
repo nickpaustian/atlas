@@ -34,6 +34,8 @@ export interface SchedulerStats {
 export interface LoadedPage {
   key: PageKey
   image: ImageBitmap
+  // When it arrived, so one waiting for a slot gives up in time
+  at?: number
 }
 
 interface ScheduledTile {
@@ -265,7 +267,7 @@ export default class TileScheduler {
       level.tiles++
       this.received.set(channel, r)
       this.loadedNotTaken.add(tile.id)
-      channel.loaded.push({ key, image })
+      channel.loaded.push({ key, image, at: performance.now() })
     } catch (error) {
       if ((error as Error)?.name === "AbortError") {
         this.aborted++
