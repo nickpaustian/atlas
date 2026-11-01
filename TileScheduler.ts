@@ -250,6 +250,7 @@ export default class TileScheduler {
 
       tile.total = Number(response.headers.get("content-length")) || 0
       const blob = await this.readBody(response, tile, context)
+      context?.fetched?.(response.url)
       const image = await createImageBitmap(blob, {
         imageOrientation: "none",
         premultiplyAlpha: "none",

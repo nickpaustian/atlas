@@ -1,5 +1,7 @@
 export interface PoolRunContext {
   progress: (bytes: number) => void
+  // The URL a response came from, once its body is read, so the pool can learn the protocol
+  fetched?: (url: string) => void
 }
 
 export interface PoolTicket {
