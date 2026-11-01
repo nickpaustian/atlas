@@ -173,6 +173,15 @@ export default class FeedbackPass {
       const fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0)!
       gl.flush()
       this.pending = { pbo, fence }
+      ReadbackGate.for(gl).submit(this, {
+        ready: () => gl.getSyncParameter(fence, gl.SYNC_STATUS) === gl.SIGNALED,
+        read: () => {
+          gl.deleteSync(fence)
+          gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pbo)
+          gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, this.buffer)
+          gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null)
+        },
+      })
     }
 
     renderer.setRenderTarget(previousTarget)
@@ -193,12 +202,7 @@ export default class FeedbackPass {
     const pending = this.pending
     if (!pending) return null
     const gl = renderer.getContext() as WebGL2RenderingContext
-    if (gl.getSyncParameter(pending.fence, gl.SYNC_STATUS) !== gl.SIGNALED) return null
-    if (!ReadbackGate.for(gl).request(this)) return null
-    gl.deleteSync(pending.fence)
-    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pending.pbo)
-    gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, this.buffer)
-    gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null)
+    if (!ReadbackGate.for(gl).collected(this)) return null
     this.pending = null
     return this.decode()
   }
@@ -268,6 +272,7 @@ export default class FeedbackPass {
       const gl = renderer.getContext() as WebGL2RenderingContext
       for (const pbo of this.pbos) gl.deleteBuffer(pbo)
       if (this.pending) gl.deleteSync(this.pending.fence)
+      ReadbackGate.for(gl).cancel(this)
     }
     this.pbos = []
     this.pending = null
