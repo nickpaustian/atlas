@@ -107,6 +107,7 @@ export default class VirtualTexture {
   public uploadBudgetMs: number
 
   private frame: number = 0
+  private feedbackFrame: number = -Infinity
   private pass: number = 0
   private lastRequested: number = 0
   private detailCapLevels: number = 0
@@ -314,11 +315,13 @@ export default class VirtualTexture {
     }
 
     // The readback of an earlier feedback render is collected once the GPU has finished it; a
-    // new one starts every feedbackInterval frames when none is in flight
+    // new one starts feedbackInterval frames after the last when none is in flight
     const ready = this.feedback.collect(renderer)
     if (ready) this.collectRequests(ready)
-    if (this.meshes.size > 0 && this.frame % this.feedbackInterval === 0 && !this.feedback.inFlight) {
+    if (this.meshes.size > 0 && this.frame - this.feedbackFrame >= this.feedbackInterval && !this.feedback.inFlight) {
       const now = this.feedback.render(renderer, scene, camera, this.meshes)
+      // Not rendered when another pass had the frame's turn: asked again next frame
+      if (now || this.feedback.inFlight) this.feedbackFrame = this.frame
       if (now) this.collectRequests(now)
     }
 

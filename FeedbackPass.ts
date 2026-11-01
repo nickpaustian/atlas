@@ -127,6 +127,8 @@ export default class FeedbackPass {
     meshes: Iterable<THREE.Mesh>
   ): Map<PageKey, PageCoverage> | null {
     if (this.pending) return null
+    // One optional pass a frame across everything on the context (see ReadbackGate.turn)
+    if (!ReadbackGate.for(renderer.getContext() as WebGL2RenderingContext).turn(this)) return null
     const size = renderer.getSize(new THREE.Vector2())
     this.setSize(size.x, size.y)
 

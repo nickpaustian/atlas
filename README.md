@@ -101,7 +101,7 @@ The slot bookkeeping is Tethys's `ResidencyPool`, which Theia uses for geometry 
 | `centreBias` | 1 | how much closeness to the screen centre counts when pages compete for slots. Screen coverage is the main factor and position mostly breaks ties: 1 makes a centre page worth about 1.25 corner pages of the same size, 4 about two, 0 ignores position |
 | `flipV` | true | three's own geometry puts v = 0 at the image bottom; pass `false` for glTF meshes, whose UVs put it at the top |
 | `feedbackScale` | 8 | the feedback target is the viewport divided by this in each axis |
-| `feedbackInterval` | 2 | frames between feedback passes; one starts only once the last one's readback is in |
+| `feedbackInterval` | 2 | frames at least between feedback passes; one starts only once the last one's readback is in and it has the frame's turn (one optional pass a frame across the context, shared with other textures and Theia's visibility pass; see Tethys's `ReadbackGate`) |
 | `feedbackOccluders` | true | draw the scene's other opaque meshes into the feedback's depth first, so pixels they hide stop asking for tiles |
 | `feedbackJitter` | true | shift each feedback pass by a different fraction of a feedback pixel (8 Halton offsets) and report what the last eight passes saw together, so surfaces smaller than a feedback pixel are not missed: with 6 masks in a wide view, pages covering under 64 screen pixels are found 67% of the time instead of 33% (all visible pages 87% instead of 73%), for no measurable extra tile traffic. Set `vt.feedback.jitter` to change it later |
 | `uploadsPerFrame` | 8 | atlas uploads per frame per channel |
