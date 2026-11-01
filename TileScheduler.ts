@@ -36,6 +36,8 @@ export interface LoadedPage {
   image: ImageBitmap
   // When it arrived, so one waiting for a slot gives up in time
   at?: number
+  // Set once it has asked a tile worth less to yield its slot
+  claimed?: boolean
 }
 
 interface ScheduledTile {

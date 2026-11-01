@@ -1,5 +1,5 @@
 import * as THREE from "three"
-import type { ResidencyOwner } from "@nickpaustian/tethys"
+import { CLAIMED, type ResidencyOwner } from "@nickpaustian/tethys"
 import type AtlasPool from "./AtlasPool.js"
 import PageCache from "./PageCache.js"
 import PageTable from "./PageTable.js"
@@ -220,9 +220,8 @@ export default class AtlasChannel {
   }
 
   // Moves downloaded tiles into slots, at most `budget` this frame and at least one, stopping
-  // past `deadline`, or at a tile still wanted whose slot is being yielded by another texture,
-  // which waits up to LAND_WAIT_MS; re-uploads the page table if residency changed or a page
-  // is still fading
+  // past `deadline`; a tile still wanted whose slot is being yielded by another texture waits
+  // up to LAND_WAIT_MS; re-uploads the page table if residency changed or a page is still fading
   public uploadLoaded(
     renderer: THREE.WebGLRenderer,
     scheduler: TileScheduler,
@@ -232,20 +231,32 @@ export default class AtlasChannel {
     deadline: number = Infinity
   ): number {
     let uploads = 0
-    while (uploads < budget && (uploads === 0 || performance.now() < deadline)) {
-      const page = this.loaded[0]
-      if (!page) break
+    // A tile waiting for a slot being yielded stays queued without holding up the ones behind
+    // it, each of which may claim a slot of its own, so swaps run side by side
+    const waiting: LoadedPage[] = []
+    for (const page of this.loaded.splice(0)) {
+      if (uploads >= budget || (uploads > 0 && performance.now() >= deadline)) {
+        waiting.push(page)
+        continue
+      }
       const { key, image, at = now } = page
       if (this.slotOf.has(key)) {
-        this.loaded.shift()
         scheduler.taken(this, key)
         image.close()
         this.touch(key, now)
         continue
       }
-      const slot = this.cache.residency.allocate(this.owner, now, key === this.root ? Infinity : this.wantedAt.get(key) ?? 0)
-      if (slot === -1 && this.wantedAt.has(key) && now - at < LAND_WAIT_MS) break
-      this.loaded.shift()
+      const wanted = this.wantedAt.has(key)
+      const slot = this.cache.residency.allocate(this.owner, now, key === this.root ? Infinity : this.wantedAt.get(key) ?? 0, wanted && !page.claimed)
+      if (slot === CLAIMED) {
+        page.claimed = true
+        waiting.push(page)
+        continue
+      }
+      if (slot === -1 && wanted && now - at < LAND_WAIT_MS) {
+        waiting.push(page)
+        continue
+      }
       scheduler.taken(this, key)
       if (slot === -1) {
         image.close()
@@ -261,6 +272,7 @@ export default class AtlasChannel {
       uploads++
       this.totalUploads++
     }
+    this.loaded.push(...waiting)
     this.pageTable.update(now, this.fadeMs)
     return uploads
   }

@@ -56,11 +56,14 @@ describe("AtlasPool", () => {
     for (const key of [...a.pageTable.residentKeys()]) a.touch(key, 520, 10)
     expect(decide(b, [{ priority: 2 }, { priority: 1 }], 550)).toEqual([])
     expect(decide(b, [{ priority: 20 }, { priority: 2 }], 560)).toEqual([{ priority: 20 }])
-    // The claimed tile of a's fades out for yieldMs while b's waits in its queue, then takes the slot
-    const leaving = [...a.pageTable.residentKeys()].filter((key) => a.pageTable.isLeaving(key))
-    expect(leaving).toHaveLength(1)
+    // Granted, but nothing of a's is given up until b's tile arrives and claims it; then it fades
+    // out for yieldMs while b's waits in its queue, and takes the slot
+    const leavingOf = () => [...a.pageTable.residentKeys()].filter((key) => a.pageTable.isLeaving(key))
+    expect(leavingOf()).toHaveLength(0)
     b.wantedAt.set(pageKey(1, 1, 0), 20)
     expect(land(b, [pageKey(1, 1, 0)], 570)).toBe(0)
+    const leaving = leavingOf()
+    expect(leaving).toHaveLength(1)
     expect(b.loaded).toHaveLength(1)
     expect(a.pageTable.residentCount).toBe(7)
     expect(land(b, [], 870)).toBe(1)
