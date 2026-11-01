@@ -1,6 +1,6 @@
 {
   "name": "@nickpaustian/atlas",
-  "version": "0.2.0",
+  "version": "0.3.0",
   "description": "Virtual texturing for three.js: stream tiles of very large images into a fixed-size atlas on demand",
   "type": "module",
   "license": "MIT",
