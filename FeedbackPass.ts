@@ -1,4 +1,5 @@
 import * as THREE from "three"
+import { ReadbackGate } from "@nickpaustian/tethys"
 import { pageKey, pagesAtLevel, type PageKey, type TileManifest } from "./TileSource.js"
 import { feedbackFragmentShader, feedbackVertexShader } from "./shaders.js"
 
@@ -193,6 +194,7 @@ export default class FeedbackPass {
     if (!pending) return null
     const gl = renderer.getContext() as WebGL2RenderingContext
     if (gl.getSyncParameter(pending.fence, gl.SYNC_STATUS) !== gl.SIGNALED) return null
+    if (!ReadbackGate.for(gl).request(this)) return null
     gl.deleteSync(pending.fence)
     gl.bindBuffer(gl.PIXEL_PACK_BUFFER, pending.pbo)
     gl.getBufferSubData(gl.PIXEL_PACK_BUFFER, 0, this.buffer)
