@@ -103,6 +103,9 @@ export default class AtlasChannel {
   // The atlas slot each of this channel's resident pages is in, and the reverse
   private slotOf: Map<PageKey, number> = new Map()
   private keyOf: Map<number, PageKey> = new Map()
+  private readonly refreshTable = (): void => {
+    this.pageTable.update(performance.now(), this.fadeMs)
+  }
 
   constructor(
     name: ChannelName,
@@ -145,6 +148,7 @@ export default class AtlasChannel {
         this.keyOf.delete(slot)
         this.slotOf.delete(key)
         this.pageTable.setEvicted(key)
+        this.cache.markStale(this.refreshTable)
       },
       // Another texture claimed the slot: the tile dissolves into the one beneath before it goes
       yield: (slot) => {
@@ -274,6 +278,7 @@ export default class AtlasChannel {
     }
     this.loaded.push(...waiting)
     this.pageTable.update(now, this.fadeMs)
+    this.cache.refreshStale()
     return uploads
   }
 

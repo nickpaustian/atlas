@@ -33,6 +33,9 @@ export default class PageCache {
   public readonly residency: ResidencyPool
 
   private initialised: boolean = false
+  // Page tables that still name a slot since given to another page, refreshed once the uploads
+  // that reuse it are done (see refreshStale)
+  private readonly staleTables: Set<() => void> = new Set()
 
   constructor({ tileSize, border, atlasSize = 4096, colorSpace = THREE.SRGBColorSpace, protectMs = 200, budget = true, yieldMs = 300 }: PageCacheOptions) {
     this.tileSize = tileSize
@@ -127,6 +130,19 @@ export default class PageCache {
     gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.NONE)
     gl.pixelStorei(gl.UNPACK_ALIGNMENT, 4)
     gl.texSubImage2D(gl.TEXTURE_2D, 0, x, y, gl.RGBA, gl.UNSIGNED_BYTE, image)
+  }
+
+  // A channel lost a slot; `refresh` rebuilds its page table
+  public markStale(refresh: () => void): void {
+    this.staleTables.add(refresh)
+  }
+
+  // Rebuilds the page table of every channel that lost a slot, so none draws from a slot another
+  // page now holds. Each channel's upload pass calls it: a slot is only reused there, and the
+  // channel that lost it may have updated its own table earlier in the frame
+  public refreshStale(): void {
+    for (const refresh of this.staleTables) refresh()
+    this.staleTables.clear()
   }
 
   public dispose(): void {

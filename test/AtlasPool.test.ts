@@ -77,4 +77,27 @@ describe("AtlasPool", () => {
     b.dispose()
     pool.dispose()
   })
+
+  it("rebuilds the page table of a texture whose slot another takes, without waiting for its own uploads", () => {
+    const pool = new AtlasPool({ atlasSize: 1024, protectMs: 100 })
+    const a = channel(pool)
+    const b = channel(pool)
+    const fine = [0, 1, 2, 3].flatMap((x) => [pageKey(0, x, 0), pageKey(0, x, 1)])
+    expect(land(a, [rootKey(manifest), ...fine], 0)).toBe(9)
+    // Past a's protection, b's tiles take a's least recently used slots
+    expect(land(b, [rootKey(manifest), pageKey(1, 0, 0)], 500)).toBe(2)
+    const taken = [...Array(a.cache.capacity).keys()].filter((slot) => b.slotKey(slot) !== -1)
+    expect(taken).toHaveLength(2)
+    // Every entry a's table names, at the level it holds, is a slot a still has
+    const named: number[] = []
+    a.pageTable.levels.forEach((level, index) => {
+      for (let i = 0; i < level.data.length; i += 4) {
+        if (level.data[i + 3] > 0 && level.data[i + 2] === index) named.push(level.data[i] + level.data[i + 1] * a.cache.slotsPerRow)
+      }
+    })
+    expect(named.filter((slot) => taken.includes(slot))).toEqual([])
+    a.dispose()
+    b.dispose()
+    pool.dispose()
+  })
 })
