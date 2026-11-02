@@ -29,6 +29,13 @@ describe("atlas tiles", () => {
     expect(readdirSync(join(out, "3"))).toEqual(["0_0.webp"])
     expect(run("inspect", out).status).toBe(0)
   })
+  it("writes lossless tiles with --lossless", async () => {
+    const out = join(dir, "lossless")
+    expect(run("tiles", join(dir, "in.png"), out, "--tile", "128", "--border", "2", "--lossless").status).toBe(0)
+    const tile = await sharp(join(out, "0", "1_1.webp")).raw().toBuffer({ resolveWithObject: true })
+    const source = await sharp(join(dir, "in.png")).extract({ left: 128 - 2, top: 128 - 2, width: 132, height: 132 }).raw().toBuffer()
+    expect(Buffer.compare(tile.data, source)).toBe(0)
+  })
   it("refuses a non-empty output folder unless forced", () => {
     const out = join(dir, "tiles")
     const refused = run("tiles", join(dir, "in.png"), out)

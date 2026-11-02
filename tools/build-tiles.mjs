@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Builds an Atlas tile pyramid from one image with sharp.
 //
-//   atlas tiles <input> <outDir> [--tile 256] [--border 4] [--format webp] [--quality 85] [--force]
+//   atlas tiles <input> <outDir> [--tile 256] [--border 4] [--format webp] [--quality 85] [--lossless] [--force]
 //
 // Output: <outDir>/manifest.json and <outDir>/<level>/<x>_<y>.<format>
 
@@ -22,7 +22,7 @@ const fail = (message) => {
 }
 const [input, outDir] = positional
 if (!input || !outDir) {
-  fail("usage: atlas tiles <input> <outDir> [--tile 256] [--border 4] [--format webp] [--quality 85] [--force]")
+  fail("usage: atlas tiles <input> <outDir> [--tile 256] [--border 4] [--format webp] [--quality 85] [--lossless] [--force]")
 }
 if (!existsSync(input) || !statSync(input).isFile()) fail(`${input} is not a file`)
 if (existsSync(outDir) && readdirSync(outDir).length > 0) {
@@ -34,7 +34,7 @@ const tileSize = Number(option("tile", 256))
 const border = Number(option("border", 4))
 const format = option("format", "webp")
 const quality = Number(option("quality", 85))
-const encode = format === "png" ? {} : { quality }
+const encode = format === "png" ? {} : args.includes("--lossless") ? { lossless: true } : { quality }
 
 const nextPow2 = (n) => 2 ** Math.ceil(Math.log2(Math.max(1, n)))
 const unlimited = { limitInputPixels: false }
