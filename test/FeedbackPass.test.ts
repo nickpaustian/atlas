@@ -34,6 +34,23 @@ describe("FeedbackPass", () => {
     expect(read(null, null, null, null)).toEqual(new Set())
   })
 
+  it("reports a pass rendered for a forecast view apart, with its tag, leaving the current view's pages as they were", () => {
+    const { f, read, joined } = pass(true)
+    const now = pageKey(0, 1, 2), ahead = pageKey(1, 0, 0)
+    expect(read([1, 2, 0], null, null, null)).toEqual(new Set([now]))
+    const internals = f as unknown as { buffer: Uint8Array; decode(view?: unknown): void }
+    internals.buffer = new Uint8Array(16)
+    internals.buffer.set([0, 0, 1, joined[0].id], 4)
+    internals.decode({ turn: 0 })
+    expect(f.take(joined[0])).toBeNull()
+    const taken = f.takeForecast(joined[0])!
+    expect(taken.view).toEqual({ turn: 0 })
+    expect(new Set(taken.pages.keys())).toEqual(new Set([ahead]))
+    expect(f.takeForecast(joined[0])).toBeNull()
+    // The next current pass still reports what the jitter cycle saw, and nothing of the forecast's
+    expect(read(null, null, null, null)).toEqual(new Set([now]))
+  })
+
   it("reports only the last pass with jitter off", () => {
     const { read } = pass(false)
     read([1, 2, 0], null, null, null)

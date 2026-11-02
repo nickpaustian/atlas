@@ -41,6 +41,10 @@ interface Member extends FeedbackMember {
   history: Map<PageKey, PageCoverage>[]
   // A decoded readback not yet taken
   fresh: boolean
+  // The pages the last pass rendered for a forecast view saw, the view's tag, and whether it is new
+  ahead: Map<PageKey, PageCoverage>
+  aheadView: unknown
+  aheadFresh: boolean
 }
 
 // Ids are written as alpha; 0 is a pixel nothing drew
@@ -74,7 +78,7 @@ export default class FeedbackPass {
   private members: Member[] = []
   private byId: (Member | undefined)[] = []
   private buffer: Uint8Array = new Uint8Array(0)
-  private pending: { pbo: WebGLBuffer; fence: WebGLSync } | null = null
+  private pending: { pbo: WebGLBuffer; fence: WebGLSync; view: unknown } | null = null
   private pbos: WebGLBuffer[] = []
   private pboSize: number = 0
   private renders: number = 0
@@ -119,7 +123,7 @@ export default class FeedbackPass {
       fragmentShader: feedbackFragmentShader,
       side: THREE.DoubleSide,
     })
-    const member: Member = { id, manifest, meshes, material, bias: (uniforms.atlasLodBias.value as number) ?? 0, requested: new Map(), history: JITTER.map(() => new Map()), fresh: false }
+    const member: Member = { id, manifest, meshes, material, bias: (uniforms.atlasLodBias.value as number) ?? 0, requested: new Map(), history: JITTER.map(() => new Map()), fresh: false, ahead: new Map(), aheadView: undefined, aheadFresh: false }
     this.members.push(member)
     this.byId[id] = member
     return member
@@ -164,10 +168,20 @@ export default class FeedbackPass {
     return m.requested
   }
 
+  // The member's pages from the last pass rendered for a forecast view, with the tag it was
+  // rendered with, once; null when none is new
+  public takeForecast(member: FeedbackMember): { view: unknown; pages: Map<PageKey, PageCoverage> } | null {
+    const m = member as Member
+    if (!m.aheadFresh) return null
+    m.aheadFresh = false
+    return { view: m.aheadView, pages: m.ahead }
+  }
+
   // Renders every member's meshes into the feedback and starts its readback (with `sync`, reads
   // and decodes it at once). False when nothing was rendered: a readback still in flight, or
-  // another pass had the frame's turn
-  public render(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.Camera): boolean {
+  // another pass had the frame's turn. With `view`, the camera stands where the host expects the
+  // camera to be: the pass is not jittered and its pages are reported apart (takeForecast)
+  public render(renderer: THREE.WebGLRenderer, scene: THREE.Scene, camera: THREE.Camera, view?: unknown): boolean {
     if (this.pending || this.members.length === 0) return false
     // One optional pass a frame across everything on the context (see ReadbackGate.turn)
     if (!ReadbackGate.for(renderer.getContext() as WebGL2RenderingContext).turn(this)) return false
@@ -210,7 +224,7 @@ export default class FeedbackPass {
     renderer.setClearColor(0x000000, 0)
     renderer.clear()
     renderer.autoClear = false
-    const restoreProjection = this.jitter ? this.shift(camera, JITTER[this.renders % JITTER.length]) : null
+    const restoreProjection = this.jitter && view === undefined ? this.shift(camera, JITTER[this.renders % JITTER.length]) : null
     // Occluders first, members hidden, so a member drawn behind one fails the depth test rather
     // than writing its page before the occluder's depth arrives
     const members = [...own.keys()]
@@ -231,7 +245,7 @@ export default class FeedbackPass {
 
     if (this.sync) {
       renderer.readRenderTargetPixels(this.target, 0, 0, this.width, this.height, this.buffer)
-      this.decode()
+      this.decode(view)
     } else {
       // The target's framebuffer is bound: read into a pixel pack buffer and fence it
       const gl = renderer.getContext() as WebGL2RenderingContext
@@ -241,7 +255,7 @@ export default class FeedbackPass {
       gl.bindBuffer(gl.PIXEL_PACK_BUFFER, null)
       const fence = gl.fenceSync(gl.SYNC_GPU_COMMANDS_COMPLETE, 0)!
       gl.flush()
-      this.pending = { pbo, fence }
+      this.pending = { pbo, fence, view }
       ReadbackGate.for(gl).submit(this, {
         ready: () => gl.getSyncParameter(fence, gl.SYNC_STATUS) === gl.SIGNALED,
         read: () => {
@@ -272,8 +286,9 @@ export default class FeedbackPass {
     if (!this.pending) return false
     const gl = renderer.getContext() as WebGL2RenderingContext
     if (!ReadbackGate.for(gl).collected(this)) return false
+    const { view } = this.pending
     this.pending = null
-    this.decode()
+    this.decode(view)
     return true
   }
 
@@ -320,9 +335,15 @@ export default class FeedbackPass {
     }
   }
 
-  private decode(): void {
-    const cycle = this.decodes++ % JITTER.length
+  private decode(view?: unknown): void {
+    const ahead = view !== undefined
+    const cycle = ahead ? 0 : this.decodes++ % JITTER.length
     for (const member of this.members) {
+      if (ahead) {
+        member.ahead = new Map()
+        member.aheadView = view
+        continue
+      }
       member.requested.clear()
       ;(this.jitter ? member.history[cycle] : member.requested).clear()
     }
@@ -341,7 +362,7 @@ export default class FeedbackPass {
       const pixel = i / 4
       const sx = ((pixel % width) + 0.5) / width * 2 - 1
       const sy = (Math.floor(pixel / width) + 0.5) / height * 2 - 1
-      const seen = this.jitter ? member.history[cycle] : member.requested
+      const seen = ahead ? member.ahead : this.jitter ? member.history[cycle] : member.requested
       const entry = seen.get(key)
       if (entry) {
         entry.x += sx
@@ -352,10 +373,14 @@ export default class FeedbackPass {
       }
     }
     for (const member of this.members) {
-      const seen = this.jitter ? member.history[cycle] : member.requested
+      const seen = ahead ? member.ahead : this.jitter ? member.history[cycle] : member.requested
       for (const entry of seen.values()) {
         entry.x /= entry.pixels
         entry.y /= entry.pixels
+      }
+      if (ahead) {
+        member.aheadFresh = true
+        continue
       }
       if (this.jitter) {
         for (const pass of member.history) {

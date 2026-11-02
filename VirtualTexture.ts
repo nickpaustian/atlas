@@ -3,6 +3,7 @@ import AtlasChannel, { type ChannelName, type ChannelOptions, type ChannelStats 
 import type AtlasPool from "./AtlasPool.js"
 import FeedbackPass, { type FeedbackMember, type PageCoverage } from "./FeedbackPass.js"
 import type { PoolClient } from "./pool.js"
+import { forecastScale, type ViewForecast } from "@nickpaustian/tethys"
 import TileScheduler, { type SchedulerOptions, type SchedulerStats } from "./TileScheduler.js"
 import {
   applyVirtualTexture,
@@ -49,6 +50,10 @@ export interface VirtualTextureOptions {
   feedbackJitter?: boolean
   // Run the feedback pass every n frames
   feedbackInterval?: number
+  // Views the host expects the camera to reach (@nickpaustian/tethys; the same forecast can drive
+  // Theia): while there are any, every other feedback pass renders one of them in turn, and its
+  // pages are asked for at forecastScale of their worth, below what the camera sees now
+  forecast?: ViewForecast
   // Positive picks coarser pages
   lodBias?: number
   // Levels held back from the finest on every channel (1 halves the resolution). A runtime
@@ -115,6 +120,13 @@ export default class VirtualTexture {
   private feedbackFrame: number = -Infinity
   private pass: number = 0
   private lastRequested: number = 0
+  public forecast: ViewForecast | null
+  // The current view's pages from the last feedback, and each forecast view's with its worth
+  private seenNow: Map<PageKey, PageCoverage> = new Map()
+  private seenAhead: Array<{ pages: Map<PageKey, PageCoverage>; scale: number } | undefined> = []
+  private feedbackRenders: number = 0
+  private forecastTurn: number = 0
+  private readonly forecastCamera = new THREE.PerspectiveCamera()
   private detailCapLevels: number = 0
   private centreBias: number
   private ownLodBias: number
@@ -139,8 +151,10 @@ export default class VirtualTexture {
     scheduler = {},
     pool,
     atlasPool,
+    forecast,
   }: VirtualTextureOptions) {
     this.feedbackInterval = feedbackInterval
+    this.forecast = forecast ?? null
     this.uploadsPerFrame = uploadsPerFrame
     this.uploadBudgetMs = uploadBudgetMs
     this.centreBias = centreBias
@@ -325,13 +339,24 @@ export default class VirtualTexture {
     // new one starts feedbackInterval frames after the last when none is in flight
     // (a pass shared through an AtlasPool decodes for every texture at its first collect)
     this.feedback.collect(renderer)
-    const ready = this.feedback.take(this.feedbackMember)
-    if (ready) this.collectRequests(ready)
+    this.takeFeedback()
+    const views = this.forecast?.views(performance.now()) ?? []
+    const count = Math.min(views.length, MAX_FORECAST_VIEWS)
+    this.seenAhead.length = count
     if (this.meshes.size > 0 && this.frame - this.feedbackFrame >= this.feedbackInterval && !this.feedback.inFlight) {
-      // Not rendered when another pass had the frame's turn: asked again next frame
-      if (this.feedback.render(renderer, scene, camera)) this.feedbackFrame = this.frame
-      const now = this.feedback.take(this.feedbackMember)
-      if (now) this.collectRequests(now)
+      // Every other pass is for a forecast view while there are any. Not rendered when another
+      // pass had the frame's turn: asked again next frame
+      const ahead = count > 0 && this.feedbackRenders % 2 === 1
+      const turn = ahead ? this.forecastTurn % count : -1
+      const rendered = ahead
+        ? this.feedback.render(renderer, scene, this.placeForecastCamera(views[turn]), { turn, scale: forecastScale(views[turn]) })
+        : this.feedback.render(renderer, scene, camera)
+      if (rendered) {
+        this.feedbackFrame = this.frame
+        this.feedbackRenders++
+        if (ahead) this.forecastTurn++
+      }
+      this.takeFeedback()
     }
 
     // Each upload reads a tile's pixels and writes them, a fraction of a millisecond; a burst
@@ -357,24 +382,57 @@ export default class VirtualTexture {
   // other textures sharing it when the atlas settles, a feedback pass later. Whatever does not
   // make the cut simply keeps drawing from its resident ancestor, so with a small atlas the
   // finest level appears at the centre and fades to coarser levels toward the edges.
-  private collectRequests(wanted: Map<PageKey, PageCoverage>): void {
+  // Whatever the feedback has decoded since: the current view's pages, or a forecast view's
+  private takeFeedback(): void {
+    let changed = false
+    const now = this.feedback.take(this.feedbackMember)
+    if (now) {
+      this.seenNow = now
+      changed = true
+    }
+    const ahead = this.feedback.takeForecast(this.feedbackMember)
+    if (ahead) {
+      const { turn, scale } = ahead.view as { turn: number; scale: number }
+      if (turn < this.seenAhead.length) this.seenAhead[turn] = { pages: ahead.pages, scale }
+      changed = true
+    }
+    if (changed) this.collectRequests()
+  }
+
+  // A camera where a forecast view puts it
+  private placeForecastCamera(view: ForecastViewLike): THREE.PerspectiveCamera {
+    const camera = this.forecastCamera
+    camera.matrixWorld.fromArray(view.matrixWorld.elements as number[])
+    camera.matrixWorld.decompose(camera.position, camera.quaternion, camera.scale)
+    camera.updateMatrixWorld(true)
+    camera.projectionMatrix.fromArray(view.projectionMatrix.elements as number[])
+    camera.projectionMatrixInverse.copy(camera.projectionMatrix).invert()
+    return camera
+  }
+
+  // Requests from what the current view sees and, at their worth, what the forecast views would
+  private collectRequests(): void {
     this.pass++
-    this.lastRequested = wanted.size
+    this.lastRequested = this.seenNow.size
     const maxLevel = this.manifest.levels - 1
 
     // Ancestors accumulate the coverage, and the coverage-weighted position, of every wanted
     // page beneath them
     const reference = new Map<PageKey, Demand>()
-    for (const [key, coverage] of wanted) {
-      let current: PageKey = key
-      let direct = true
-      while (true) {
-        accumulate(reference, current, coverage.pixels, coverage.x, coverage.y, direct)
-        if (pageLevel(current) >= maxLevel) break
-        current = parentKey(current)
-        direct = false
+    const add = (pages: Map<PageKey, PageCoverage>, scale: number) => {
+      for (const [key, coverage] of pages) {
+        let current: PageKey = key
+        let direct = true
+        while (true) {
+          accumulate(reference, current, coverage.pixels * scale, coverage.x, coverage.y, direct)
+          if (pageLevel(current) >= maxLevel) break
+          current = parentKey(current)
+          direct = false
+        }
       }
     }
+    add(this.seenNow, 1)
+    for (const ahead of this.seenAhead) if (ahead) add(ahead.pages, ahead.scale)
 
     const now = performance.now()
     for (const channel of this.channels.values()) {
@@ -459,6 +517,11 @@ interface Demand {
   y: number
   direct: boolean
 }
+
+// Most forecast views rendered in turn (see the forecast option)
+const MAX_FORECAST_VIEWS = 8
+
+type ForecastViewLike = ReturnType<ViewForecast["views"]>[number]
 
 const accumulate = (
   into: Map<PageKey, Demand>,
