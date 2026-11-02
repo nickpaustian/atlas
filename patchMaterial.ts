@@ -3,7 +3,13 @@ import type AtlasChannel from "./AtlasChannel.js"
 import type { ChannelName } from "./AtlasChannel.js"
 import { atlasChannelChunk, atlasSharedChunk } from "./shaders.js"
 
-export type PatchableMaterial = THREE.Material & Partial<Record<ChannelName, THREE.Texture | null>>
+type Slot = Exclude<ChannelName, "ormMap">
+
+export type PatchableMaterial = THREE.Material & Partial<Record<Slot, THREE.Texture | null>>
+
+// The slots ormMap feeds, in the order three's standard shader samples them
+export const packedSlots: readonly Slot[] = ["roughnessMap", "metalnessMap", "aoMap"]
+const slotsOf = (name: ChannelName): readonly Slot[] => (name === "ormMap" ? packedSlots : [name])
 
 export interface PatchOptions {
   // The geometry carries an atlasTriUv attribute (see prepareTriangleTint) for per-triangle tint
@@ -34,7 +40,7 @@ export function prepareTriangleTint(geometry: THREE.BufferGeometry): THREE.Buffe
 }
 
 // Where each channel is sampled in three's chunks, and the call to swap for ours
-const hooks: Record<ChannelName, { chunk: string; call: string; uv: string }> = {
+const hooks: Record<Slot, { chunk: string; call: string; uv: string }> = {
   map: { chunk: "map_fragment", call: "texture2D( map, vMapUv )", uv: "vMapUv" },
   normalMap: { chunk: "normal_fragment_maps", call: "texture2D( normalMap, vNormalMapUv )", uv: "vNormalMapUv" },
   roughnessMap: { chunk: "roughnessmap_fragment", call: "texture2D( roughnessMap, vRoughnessMapUv )", uv: "vRoughnessMapUv" },
@@ -67,7 +73,7 @@ export function applyVirtualTexture(
   { triangleTint = false }: PatchOptions = {}
 ): void {
   const list = [...channels]
-  for (const channel of list) material[channel.name] = channel.cache.texture
+  for (const channel of list) for (const slot of slotsOf(channel.name)) material[slot] = channel.cache.texture
 
   const ownKey = Object.prototype.hasOwnProperty.call(material, "customProgramCacheKey")
   const previous: PreviousPatch = {
@@ -96,6 +102,10 @@ export function applyVirtualTexture(
     let fragment = shader.fragmentShader.replace("#include <common>", `#include <common>\n${header}`)
 
     for (const channel of list) {
+      if (channel.name === "ormMap") {
+        fragment = patchPacked(fragment)
+        continue
+      }
       const hook = hooks[channel.name]
       const include = `#include <${hook.chunk}>`
       if (!fragment.includes(include)) continue
@@ -109,8 +119,24 @@ export function applyVirtualTexture(
   material.needsUpdate = true
 }
 
+// ormMap is looked up once, ahead of the first chunk that reads it, and each chunk takes its
+// component from that texel: sampled inside a chunk's own block, the lookup's derivatives would
+// sit in control flow the compiler cannot prove uniform
+function patchPacked(fragment: string): string {
+  const includes = packedSlots.map((slot) => `#include <${hooks[slot].chunk}>`).filter((include) => fragment.includes(include))
+  if (includes.length === 0) return fragment
+  const first = includes.reduce((a, b) => (fragment.indexOf(a) < fragment.indexOf(b) ? a : b))
+  let patched = fragment.replace(first, `atlasOrmTexel = atlasSample_ormMap( ${hooks.roughnessMap.uv} );\n${first}`)
+  for (const slot of packedSlots) {
+    const hook = hooks[slot]
+    const include = `#include <${hook.chunk}>`
+    if (patched.includes(include)) patched = patched.replace(include, THREE.ShaderChunk[hook.chunk].split(hook.call).join("atlasOrmTexel"))
+  }
+  return patched.replace("void main() {", "vec4 atlasOrmTexel;\nvoid main() {")
+}
+
 export function removeVirtualTexture(material: PatchableMaterial, channels: Iterable<AtlasChannel>): void {
-  for (const channel of channels) material[channel.name] = null
+  for (const channel of channels) for (const slot of slotsOf(channel.name)) material[slot] = null
   const previous = previousPatches.get(material)
   previousPatches.delete(material)
   material.onBeforeCompile = previous?.onBeforeCompile ?? (() => {})

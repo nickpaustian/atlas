@@ -13,7 +13,7 @@ import { fileURLToPath } from "node:url"
 import { createRequire } from "node:module"
 import { serve, parseArgs } from "./serve.mjs"
 
-const channelNames = ["map", "normalMap", "roughnessMap", "metalnessMap", "aoMap", "emissiveMap", "specularMap"]
+const channelNames = ["map", "normalMap", "roughnessMap", "metalnessMap", "aoMap", "emissiveMap", "specularMap", "ormMap"]
 const { positional, option, flag } = parseArgs(process.argv.slice(2))
 const [dir] = positional
 const fail = (message) => {

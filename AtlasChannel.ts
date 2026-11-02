@@ -25,6 +25,9 @@ export type ChannelName =
   | "aoMap"
   | "emissiveMap"
   | "specularMap"
+  // Occlusion, roughness and metalness packed in r, g and b (glTF's layout), feeding aoMap,
+  // roughnessMap and metalnessMap from one lookup
+  | "ormMap"
 
 export interface ChannelOptions {
   source: TileSource
@@ -68,6 +71,7 @@ const fallbacks: Record<ChannelName, THREE.Vector4> = {
   metalnessMap: new THREE.Vector4(1, 1, 1, 1),
   aoMap: new THREE.Vector4(1, 1, 1, 1),
   specularMap: new THREE.Vector4(1, 1, 1, 1),
+  ormMap: new THREE.Vector4(1, 1, 0, 1),
 }
 
 // One streamed map. All channels share the reference channel's UV space and feedback; this

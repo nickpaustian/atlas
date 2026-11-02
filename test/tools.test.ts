@@ -58,3 +58,26 @@ describe("atlas test-texture", () => {
     expect([meta.width, meta.height]).toEqual([256, 256])
   })
 })
+
+describe("atlas orm", () => {
+  it("packs occlusion, roughness and metalness into r, g and b at the largest input's size", async () => {
+    const out = join(dir, "orm.png")
+    const grey = (w: number, h: number, value: number) => sharp(Buffer.alloc(w * h, value), { raw: { width: w, height: h, channels: 1 } }).png()
+    await grey(64, 64, 200).toFile(join(dir, "ao.png"))
+    await grey(128, 128, 90).toFile(join(dir, "rough.png"))
+    const result = run("orm", out, "--ao", join(dir, "ao.png"), "--roughness", join(dir, "rough.png"))
+    expect(result.status).toBe(0)
+    const { data, info } = await sharp(out).raw().toBuffer({ resolveWithObject: true })
+    expect([info.width, info.height, info.channels]).toEqual([128, 128, 3])
+    expect([...data.subarray(0, 3)]).toEqual([200, 90, 0])
+  })
+  it("takes constants, a size, and refuses to overwrite unless forced", async () => {
+    const out = join(dir, "orm.png")
+    expect(run("orm", out, "--roughness", join(dir, "rough.png")).status).toBe(1)
+    expect(run("orm", out, "--roughness", join(dir, "rough.png"), "--metalness", "1", "--size", "32", "--force").status).toBe(0)
+    const { data, info } = await sharp(out).raw().toBuffer({ resolveWithObject: true })
+    expect([info.width, info.height]).toEqual([32, 32])
+    expect([...data.subarray(0, 3)]).toEqual([255, 90, 255])
+    expect(run("orm", out, "--ao", "2", "--force").stderr).toMatch(/between 0 and 1/)
+  })
+})

@@ -55,11 +55,12 @@ const vt = new VirtualTexture({
 })
 ```
 
-- Channel names are the material properties: `map`, `normalMap`, `roughnessMap`, `metalnessMap`, `aoMap`, `emissiveMap`, `specularMap`.
+- Channel names are the material properties: `map`, `normalMap`, `roughnessMap`, `metalnessMap`, `aoMap`, `emissiveMap`, `specularMap`, plus `ormMap`.
+- `ormMap` is occlusion, roughness and metalness packed in r, g and b, glTF's layout: one channel feeds `aoMap`, `roughnessMap` and `metalnessMap`, looked up once per fragment instead of three times, with one tile pyramid and one cache. It cannot stream alongside those three. three multiplies the map by the material's `roughness` and `metalness`, so set `metalness` to 1 for the blue channel to take effect. Build its source with `atlas orm` (below).
 - The largest channel is the *reference*; feedback requests are made in its page grid. A smaller channel must be the reference halved a whole number of times (same tile size and border), and simply sits that many levels coarser.
 - Colour space is sRGB for `map` and `emissiveMap`, linear for the rest, unless `colorSpace` is given.
 - Normal maps suffer most under lossy compression; build their tiles with a higher `--quality` (92 is a reasonable floor) than colour.
-- Before a channel's root page lands it returns a neutral fallback (grey diffuse, flat normal, white roughness, metalness and AO).
+- Before a channel's root page lands it returns a neutral fallback (grey diffuse, flat normal, white roughness, metalness and AO; for `ormMap` no occlusion, full roughness and no metalness).
 
 Any built-in material works: `attach` expands the three chunk that samples each slot (`map_fragment`, `normal_fragment_maps`, `aomap_fragment`, ...) and swaps its `texture2D` call for the atlas lookup through `onBeforeCompile`. A patch already on the material runs first and stays, and `detach` restores it. Custom materials can include `atlasSharedChunk` and `atlasChannelChunk(name)` and call `atlasSample_<name>(uv)` directly.
 
@@ -143,6 +144,15 @@ atlas tiles input.png out/dir [--tile 256] [--border 4] [--format webp] [--quali
 ```
 
 The tool pads the image so the level-0 page grid is a power of two, builds mip levels down to a single page (Lanczos), and cuts every level into tiles of `tileSize` with a `border` of edge pixels on each side, so bilinear filtering never bleeds across tiles. It writes `manifest.json` next to `{level}/{x}_{y}.webp`; the manifest carries a `version` (1) that the loader checks and a per-build token. The output folder must be empty unless `--force` is given, which replaces its contents. Serve the folder as static files with a long cache lifetime. The layout is written down in [formats.md](docs/formats.md).
+
+### Packed occlusion, roughness and metalness
+
+```
+atlas orm orm.png --ao ao.png --roughness roughness.png [--metalness metal.png] [--size 4096] [--force]
+atlas tiles orm.png out/statue-ormMap
+```
+
+Each input is an image, whose first channel is taken, or a constant from 0 to 1; left out, occlusion is 1, roughness 1 and metalness 0, so an object with no metal needs no metalness map. Every image is resized to the largest input, or to `--size` on its longer side; these maps rarely need the colour map's resolution.
 
 ### Diagnostic texture
 

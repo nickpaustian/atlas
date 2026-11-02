@@ -7,6 +7,7 @@ import { forecastScale, type ViewForecast } from "@nickpaustian/tethys"
 import TileScheduler, { type SchedulerOptions, type SchedulerStats } from "./TileScheduler.js"
 import {
   applyVirtualTexture,
+  packedSlots,
   prepareTriangleTint,
   removeVirtualTexture,
   type PatchableMaterial,
@@ -164,6 +165,8 @@ export default class VirtualTexture {
     if (source) inputs.map = source
     const entries = Object.entries(inputs) as [ChannelName, ChannelInput][]
     if (entries.length === 0) throw new Error("Atlas: a VirtualTexture needs at least one channel")
+    const packed = packedSlots.filter((slot) => slot in inputs)
+    if (inputs.ormMap && packed.length > 0) throw new Error(`Atlas: ormMap feeds ${packed.join(" and ")}, so it cannot stream alongside them`)
 
     const options = entries.map(([name, input]) => ({
       name,
