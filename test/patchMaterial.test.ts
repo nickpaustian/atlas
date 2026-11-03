@@ -33,4 +33,14 @@ describe("applyVirtualTexture", () => {
     expect(fragment).toMatch(/atlasSample_aoMap\( vAoMapUv \)/)
     expect(fragment).not.toMatch(/atlasOrmTexel/)
   })
+
+  it("works out the level and UV once per pixel, from the first channel's UV, ahead of every lookup", () => {
+    const material = new THREE.MeshStandardMaterial()
+    applyVirtualTexture(material, [channel("map"), channel("normalMap"), channel("ormMap")], {})
+    const fragment = compile(material)
+    expect(fragment.match(/atlasPrepare\( vMapUv \);/g)).toHaveLength(1)
+    const main = fragment.indexOf("void main() {")
+    expect(fragment.indexOf("atlasPrepare( vMapUv );")).toBeGreaterThan(main)
+    for (const name of ["map", "normalMap", "ormMap"]) expect(fragment.lastIndexOf(`atlasSample_${name}(`)).toBeGreaterThan(fragment.indexOf("atlasPrepare( vMapUv );"))
+  })
 })

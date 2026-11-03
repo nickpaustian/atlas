@@ -100,6 +100,9 @@ export function applyVirtualTexture(
 
     const header = [define + atlasSharedChunk, ...list.map((c) => atlasChannelChunk(c.name, c.name === "map"))].join("\n")
     let fragment = shader.fragmentShader.replace("#include <common>", `#include <common>\n${header}`)
+    const sampledUv = list
+      .map((channel) => hooks[channel.name === "ormMap" ? packedSlots[0] : channel.name])
+      .find((hook) => fragment.includes(`#include <${hook.chunk}>`))?.uv
 
     for (const channel of list) {
       if (channel.name === "ormMap") {
@@ -112,6 +115,7 @@ export function applyVirtualTexture(
       const expanded = THREE.ShaderChunk[hook.chunk].split(hook.call).join(`atlasSample_${channel.name}( ${hook.uv} )`)
       fragment = fragment.replace(include, expanded)
     }
+    if (sampledUv) fragment = fragment.replace("void main() {", `void main() {\n  atlasPrepare( ${sampledUv} );`)
     shader.fragmentShader = fragment
   }
   const key = `atlas:${list.map((c) => c.name).join(",")}${triangleTint ? ":tri" : ""}#${++generation}`
